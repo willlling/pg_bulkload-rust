@@ -1,11 +1,12 @@
+mod connection;
 mod csv;
+mod outcome;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use csv::{Dialect, MAX_BYTES, Records, Row};
-use postgres::{Client, NoTls, Transaction};
+use postgres::{Client, Transaction};
 use std::{
     collections::HashSet,
-    env,
     fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, Write},
     os::unix::fs::OpenOptionsExt,
@@ -17,9 +18,11 @@ mod control;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Stream UTF-8 CSV into PostgreSQL over a trusted local socket"
+    about = "Stream UTF-8 CSV into PostgreSQL over a trusted socket or verified TLS"
 )]
 struct Args {
+    #[command(flatten)]
+    connection: connection::Connection,
     #[arg(long)]
     schema: Option<String>,
     #[arg(long, required_unless_present = "control", requires = "schema")]
@@ -82,41 +85,6 @@ fn statement(columns: &[String], schema: &str, table: &str) -> Result<String> {
     ))
 }
 
-fn connect() -> Result<Client> {
-    let socket =
-        PathBuf::from(env::var_os("PGHOST").context("set PGHOST to a trusted socket directory")?);
-    ensure!(
-        socket.is_absolute(),
-        "PGHOST must be an absolute Unix socket directory"
-    );
-    let port = env::var_os("PGPORT")
-        .map(|p| {
-            p.into_string()
-                .map_err(|_| anyhow::anyhow!("invalid port"))?
-                .parse::<u16>()
-                .context("invalid port")
-        })
-        .transpose()?
-        .unwrap_or(5432);
-    let mut config = postgres::Config::new();
-    config
-        .host_path(socket)
-        .port(port)
-        .user(&env::var("PGUSER")?)
-        .dbname(&env::var("PGDATABASE")?)
-        .options("-c search_path=pg_catalog")
-        .notice_callback(|_| {});
-    let mut client = config.connect(NoTls)?;
-    ensure!(
-        client
-            .query_one("SHOW server_encoding", &[])?
-            .get::<_, String>(0)
-            == "UTF8",
-        "UTF8 database required"
-    );
-    Ok(client)
-}
-
 #[derive(Default)]
 struct Stats {
     read: u64,
@@ -139,7 +107,6 @@ fn reason(code: &str) -> Option<&'static str> {
         "22007" => "invalid datetime",
         "22008" => "datetime out of range",
         "23502" => "not null violation",
-        "23503" => "foreign key violation",
         "23505" => "unique violation",
         "23514" => "check violation",
         _ => return None,
@@ -191,6 +158,11 @@ impl Load {
             }
             Err(e) => {
                 let code = e.code().map_or("unknown", |c| c.code());
+                // A parent may be in a later half or COPY batch.
+                ensure!(
+                    code != "23503",
+                    "COPY failed (SQLSTATE 23503 foreign key violation), cannot safely isolate rows"
+                );
                 let Some(description) = reason(code) else {
                     bail!("COPY failed (SQLSTATE {code})")
                 };
@@ -200,7 +172,14 @@ impl Load {
                     "COPY batch starting at line {}: {message}",
                     rows[0].line
                 );
-                tx.batch_execute("ROLLBACK TO SAVEPOINT batch; RELEASE SAVEPOINT batch")?;
+                if let Err(reset) =
+                    tx.batch_execute("ROLLBACK TO SAVEPOINT batch; RELEASE SAVEPOINT batch")
+                {
+                    bail!(
+                        "COPY failed ({message}), savepoint recovery failed (SQLSTATE {})",
+                        reset.code().map_or("unknown", |c| c.code())
+                    );
+                }
                 if rows.len() == 1 {
                     return self.reject(&rows[0], &message);
                 }
@@ -289,7 +268,11 @@ fn run(args: Args) -> Result<()> {
         Some(file) => Box::new(BufReader::new(file)),
     };
     let records = Records::new(reader, dialect);
-    let mut client = if args.dry_run { None } else { Some(connect()?) };
+    let mut client = if args.dry_run {
+        None
+    } else {
+        Some(args.connection.connect()?)
+    };
     let log = args
         .rejects
         .map(|p| {
@@ -309,30 +292,11 @@ fn run(args: Args) -> Result<()> {
     };
     let mut tx = client.as_mut().map(Client::transaction).transpose()?;
     let result = load.stream(tx.as_mut(), records, args.column.len(), args.header);
-    let s = load.stats;
-    if let Err(error) = result {
-        eprintln!("read={} rejected={} aborted", s.read, s.rejected);
-        if let Some(tx) = tx {
-            tx.rollback().context("rollback failed")?;
-        }
-        return Err(error);
-    }
-    if let Some(tx) = tx {
-        tx.commit()
-            .context("commit failed, verify outcome before retrying")?;
-    }
-    println!(
-        "read={} accepted={} rejected={} committed={}",
-        s.read,
-        s.accepted,
-        s.rejected,
-        if args.dry_run { 0 } else { s.accepted }
-    );
-    Ok(())
+    outcome::finish(tx, result, load.stats)
 }
 
 fn main() -> Result<()> {
-    run(Args::parse())
+    run(Args::parse()).map_err(outcome::diagnostic)
 }
 
 #[cfg(test)]
@@ -347,7 +311,7 @@ mod tests {
     #[test]
     fn fail_closed() {
         for code in [
-            "08006", "53100", "40001", "P0001", "XX000", "22012", "57014",
+            "23503", "08006", "53100", "40001", "P0001", "XX000", "22012", "57014",
         ] {
             assert!(reason(code).is_none());
         }
