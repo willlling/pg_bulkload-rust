@@ -35,6 +35,14 @@ printf '%s\n' '5;NULL' 'bad;无效编号' '6;"NULL"' |
 - 默认仅未引用的空字段代表 NULL，`""` 是空串。自定义 `--null` 只匹配未引用的完整值，标记不能含分隔符、引号、CR、LF 或 NUL。保留空白。空行作为一个空字段处理，单独的 `\.` 按数据处理。发送前将非 NULL 值全部引用。
 - 接受 LF、CRLF、末行无换行及引用字段内的换行。单条原始记录含行尾最多 4 MiB。拒绝文件开头的 UTF-8 BOM、无效 UTF-8、NUL、字段外的孤立 CR、未闭合或位置不合法的引号（包括闭引号后的空格）。这些错误及表头错误始终终止，不猜测恢复边界。
 
+## 锁等待和中断
+
+导入事务内，每次获取锁最多等待 **5 秒**（[lock_timeout](https://www.postgresql.org/docs/16/runtime-config-client.html#GUC-LOCK-TIMEOUT)）。已有更短的非零值时沿用它。多次等待分别计时，命令和整次导入没有统一的 5 秒期限。超时终止导入，不消耗坏行额度。不会修改服务器默认值或已有的 statement_timeout。
+
+在提供 [client_connection_check_interval](https://www.postgresql.org/docs/17/runtime-config-connection.html#GUC-CLIENT-CONNECTION-CHECK-INTERVAL) 的版本上，事务内同时启用每秒一次的断连检查，保留已有的更短间隔。PostgreSQL 16/17 需要 Linux、macOS、illumos 或 BSD 等系统的内核事件支持。客户端被中断后，服务端发现断连的时间取决于系统和网络，不能保证一秒内退出。即使未发现断连，锁等待仍受上述超时限制。
+
+COPY 期间退出且未发送 COMMIT 时，连接关闭后数据库会丢弃未提交的事务。客户端退出不能证明回滚已经完成。如果 COMMIT 已发送但未收到结果，先核对目标数据再决定是否重试。
+
 ## 事务和拒绝文件
 
 默认遇错整次回滚。每批累计到 4096 条或原文与编码结果合计达到 4 MiB 就发送 COPY，最后一条可使批大小超过该阈值。内存由批次、单条上限和编码缓冲区限制。所有批次使用一个事务。计数排除表头，成功时 read 等于 accepted 加 rejected。失败时返回非零，read 只统计已完整解析的数据记录。

@@ -220,6 +220,16 @@ impl Load {
                 "header width mismatch"
             );
         }
+        if let Some(tx) = tx.as_mut() {
+            // pg_settings reports both values in ms. Zero disables the timer.
+            // A disconnected client may go unnoticed even with periodic checks.
+            tx.batch_execute(
+                "SELECT set_config(name, least(nullif(setting::int, 0), cap_ms)::text, true)
+                 FROM pg_catalog.pg_settings
+                 JOIN (VALUES ('lock_timeout', 5000), ('client_connection_check_interval', 1000))
+                      AS limits(name, cap_ms) USING (name)",
+            )?;
+        }
         let mut batch = Vec::new();
         let mut bytes = 0;
         while let Some(row) = records.next()? {

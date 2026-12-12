@@ -19,6 +19,9 @@ fn cli() -> Command {
     cmd
 }
 
+#[path = "cli/locks.rs"]
+mod locks;
+
 fn feed(cmd: &mut Command, data: &str, success: bool) -> Output {
     let mut child = cmd
         .stdin(Stdio::piped())
