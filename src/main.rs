@@ -1,28 +1,33 @@
+mod connection;
 mod csv;
+mod outcome;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use csv::{Dialect, MAX_BYTES, Records, Row};
-use postgres::{Client, NoTls, Transaction};
+use postgres::{Client, Transaction};
 use std::{
     collections::HashSet,
-    env,
     fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, Write},
     os::unix::fs::OpenOptionsExt,
     path::PathBuf,
 };
 
+mod control;
+
 #[derive(Parser)]
 #[command(
     version,
-    about = "Stream UTF-8 CSV into PostgreSQL over a trusted local socket"
+    about = "Stream UTF-8 CSV into PostgreSQL over a trusted socket or verified TLS"
 )]
 #[command(group(clap::ArgGroup::new("limits").multiple(true)))]
 struct Args {
+    #[command(flatten)]
+    connection: connection::Connection,
     #[arg(long)]
-    schema: String,
-    #[arg(long)]
-    table: String,
+    schema: Option<String>,
+    #[arg(long, required_unless_present = "control", requires = "schema")]
+    table: Option<String>,
     /// Target columns in input order. Repeat for each field.
     #[arg(long, required = true)]
     column: Vec<String>,
@@ -42,7 +47,10 @@ struct Args {
     /// Skip one logical header after checking its field count
     #[arg(long)]
     header: bool,
-    /// Validate CSV and width offline
+    /// PostgreSQL date input order during COPY (server inherits the connection setting)
+    #[arg(long, value_enum, default_value = "ymd")]
+    date_order: date_order::DateOrder,
+    /// Validate CSV and width offline without server type conversion
     #[arg(long, conflicts_with = "rejects")]
     dry_run: bool,
     /// Maximum immediate unique violations (keep existing/first). Data defaults to zero.
@@ -67,6 +75,9 @@ struct Args {
     /// Create a private JSON Lines file
     #[arg(long, requires = "limits")]
     rejects: Option<PathBuf>,
+    /// Restricted CSV control file. Requires explicit WRITER=BUFFERED for COPY.
+    #[arg(long, conflicts_with_all = ["schema", "table", "input", "delimiter", "quote", "escape", "null", "header"])]
+    control: Option<PathBuf>,
 }
 
 mod budget;
@@ -79,57 +90,21 @@ fn ident(s: &str) -> Result<String> {
     Ok(format!("\"{}\"", s.replace('"', "\"\"")))
 }
 
-fn statement(args: &Args) -> Result<String> {
+fn statement(columns: &[String], schema: &str, table: &str) -> Result<String> {
     ensure!(
-        args.column.iter().collect::<HashSet<_>>().len() == args.column.len(),
+        columns.iter().collect::<HashSet<_>>().len() == columns.len(),
         "duplicate column"
     );
-    let columns = args
-        .column
+    let columns = columns
         .iter()
         .map(|s| ident(s))
         .collect::<Result<Vec<_>>>()?;
     Ok(format!(
         "COPY {}.{} ({}) FROM STDIN WITH (FORMAT csv, ENCODING 'UTF8')",
-        ident(&args.schema)?,
-        ident(&args.table)?,
+        ident(schema)?,
+        ident(table)?,
         columns.join(",")
     ))
-}
-
-fn connect() -> Result<Client> {
-    let socket =
-        PathBuf::from(env::var_os("PGHOST").context("set PGHOST to a trusted socket directory")?);
-    ensure!(
-        socket.is_absolute(),
-        "PGHOST must be an absolute Unix socket directory"
-    );
-    let port = env::var_os("PGPORT")
-        .map(|p| {
-            p.into_string()
-                .map_err(|_| anyhow::anyhow!("invalid port"))?
-                .parse::<u16>()
-                .context("invalid port")
-        })
-        .transpose()?
-        .unwrap_or(5432);
-    let mut config = postgres::Config::new();
-    config
-        .host_path(socket)
-        .port(port)
-        .user(&env::var("PGUSER")?)
-        .dbname(&env::var("PGDATABASE")?)
-        .options("-c search_path=pg_catalog")
-        .notice_callback(|_| {});
-    let mut client = config.connect(NoTls)?;
-    ensure!(
-        client
-            .query_one("SHOW server_encoding", &[])?
-            .get::<_, String>(0)
-            == "UTF8",
-        "UTF8 database required"
-    );
-    Ok(client)
 }
 
 #[derive(Default)]
@@ -139,7 +114,10 @@ struct Stats {
     accepted: u64,
 }
 
+mod date_order;
+
 struct Load {
+    date_order: date_order::DateOrder,
     sql: String,
     limit: u64,
     budgets: Option<budget::Budgets>,
@@ -155,7 +133,6 @@ fn reason(code: &str) -> Option<&'static str> {
         "22007" => "invalid datetime",
         "22008" => "datetime out of range",
         "23502" => "not null violation",
-        "23503" => "foreign key violation",
         "23505" => "unique violation",
         "23514" => "check violation",
         _ => return None,
@@ -222,6 +199,11 @@ impl Load {
                     bail!("COPY failed (SQLSTATE 23503), cannot safely isolate rows");
                 }
                 let code = e.code().map_or("unknown", |c| c.code());
+                // A parent may be in a later half or COPY batch.
+                ensure!(
+                    code != "23503",
+                    "COPY failed (SQLSTATE 23503 foreign key violation), cannot safely isolate rows"
+                );
                 let Some(description) = reason(code) else {
                     bail!("COPY failed (SQLSTATE {code})")
                 };
@@ -231,7 +213,14 @@ impl Load {
                     "COPY batch starting at line {}: {message}",
                     rows[0].line
                 );
-                tx.batch_execute("ROLLBACK TO SAVEPOINT batch; RELEASE SAVEPOINT batch")?;
+                if let Err(reset) =
+                    tx.batch_execute("ROLLBACK TO SAVEPOINT batch; RELEASE SAVEPOINT batch")
+                {
+                    bail!(
+                        "COPY failed ({message}), savepoint recovery failed (SQLSTATE {})",
+                        reset.code().map_or("unknown", |c| c.code())
+                    );
+                }
                 if rows.len() == 1 {
                     if self.budgets.is_some() && code == "23505" {
                         ensure!(
@@ -259,11 +248,25 @@ impl Load {
         width: usize,
         header: bool,
     ) -> Result<()> {
+        // Set once before any batch savepoint, so retries inherit the same order.
+        if let Some(t) = tx.as_deref_mut() {
+            self.date_order.apply(t)?;
+        }
         if header {
             ensure!(
                 records.next()?.context("missing header")?.width == width,
                 "header width mismatch"
             );
+        }
+        if let Some(tx) = tx.as_mut() {
+            // pg_settings reports both values in ms. Zero disables the timer.
+            // A disconnected client may go unnoticed even with periodic checks.
+            tx.batch_execute(
+                "SELECT set_config(name, least(nullif(setting::int, 0), cap_ms)::text, true)
+                 FROM pg_catalog.pg_settings
+                 JOIN (VALUES ('lock_timeout', 5000), ('client_connection_check_interval', 1000))
+                      AS limits(name, cap_ms) USING (name)",
+            )?;
         }
         let mut batch = Vec::new();
         let mut bytes = 0;
@@ -273,7 +276,7 @@ impl Load {
                 if let Some(t) = tx.as_deref_mut() {
                     self.batch(t, &batch)?;
                 }
-                batch.clear();
+                records.recycle(batch.drain(..));
                 bytes = 0;
                 self.reject(
                     &row,
@@ -285,11 +288,12 @@ impl Load {
                 batch.push(row);
                 if bytes >= MAX_BYTES || batch.len() >= 4096 {
                     self.batch(t, &batch)?;
-                    batch.clear();
+                    records.recycle(batch.drain(..));
                     bytes = 0;
                 }
             } else {
                 self.stats.accepted += 1;
+                records.recycle([row]);
             }
         }
         if let Some(t) = tx {
@@ -320,15 +324,38 @@ fn run(args: Args) -> Result<()> {
 }
 
 fn import(args: Args) -> Result<()> {
-    let sql = statement(&args)?;
-    let dialect = Dialect::new(args.delimiter, args.quote, args.escape, args.null)?;
-    let reader: Box<dyn BufRead> = if args.input.as_os_str() == "-" {
-        Box::new(io::stdin().lock())
+    let source = if let Some(path) = &args.control {
+        control::parse(path, args.rejects.is_some())?
     } else {
-        Box::new(BufReader::new(File::open(args.input)?))
+        control::Source {
+            schema: args.schema.context("missing schema")?,
+            table: args.table.context("missing table")?,
+            dialect: Dialect::new(args.delimiter, args.quote, args.escape, args.null)?,
+            file: (args.input.as_os_str() != "-")
+                .then(|| File::open(args.input))
+                .transpose()?,
+            skip: 0,
+            limit: u64::MAX,
+        }
+    };
+    let sql = statement(&args.column, &source.schema, &source.table)?;
+    if let Some(path) = &args.rejects {
+        ensure!(
+            matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound),
+            "rejects path must be new"
+        );
+    }
+    let dialect = source.dialect;
+    let reader: Box<dyn BufRead> = match source.file {
+        None => Box::new(io::stdin().lock()),
+        Some(file) => Box::new(BufReader::new(file)),
     };
     let records = Records::new(reader, dialect);
-    let mut client = if args.dry_run { None } else { Some(connect()?) };
+    let mut client = if args.dry_run {
+        None
+    } else {
+        Some(args.connection.connect()?)
+    };
     let log = args
         .rejects
         .map(|p| {
@@ -339,39 +366,22 @@ fn import(args: Args) -> Result<()> {
                 .open(p)
         })
         .transpose()?;
+    let records = records.window(source.skip, source.limit);
     let mut load = Load {
         sql,
         limit: args.max_errors.unwrap_or(0),
         budgets: budget::Budgets::new(args.max_duplicate_errors, args.max_data_errors),
         log,
         stats: Stats::default(),
+        date_order: args.date_order,
     };
     let mut tx = client.as_mut().map(Client::transaction).transpose()?;
     let result = load.stream(tx.as_mut(), records, args.column.len(), args.header);
-    let s = load.stats;
-    if let Err(error) = result {
-        eprintln!("read={} rejected={} aborted", s.read, s.rejected);
-        if let Some(tx) = tx {
-            tx.rollback().context("rollback failed")?;
-        }
-        return Err(error);
-    }
-    if let Some(tx) = tx {
-        tx.commit()
-            .context("commit failed, verify outcome before retrying")?;
-    }
-    println!(
-        "read={} accepted={} rejected={} committed={}",
-        s.read,
-        s.accepted,
-        s.rejected,
-        if args.dry_run { 0 } else { s.accepted }
-    );
-    Ok(())
+    outcome::finish(tx, result, load.stats)
 }
 
 fn main() -> Result<()> {
-    run(Args::parse())
+    run(Args::parse()).map_err(outcome::diagnostic)
 }
 
 #[cfg(test)]
@@ -386,7 +396,7 @@ mod tests {
     #[test]
     fn fail_closed() {
         for code in [
-            "08006", "53100", "40001", "P0001", "XX000", "22012", "57014",
+            "23503", "08006", "53100", "40001", "P0001", "XX000", "22012", "57014",
         ] {
             assert!(reason(code).is_none());
         }

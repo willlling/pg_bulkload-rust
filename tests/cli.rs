@@ -22,6 +22,9 @@ fn cli() -> Command {
     cmd
 }
 
+#[path = "cli/locks.rs"]
+mod locks;
+
 fn feed(cmd: &mut Command, data: &str, success: bool) -> Output {
     let mut child = cmd
         .stdin(Stdio::piped())
@@ -51,6 +54,44 @@ fn offline() {
     feed(cli().args(["--dry-run", "--delimiter", "\""]), "", false);
     feed(cli().args(["--max-errors", "1"]), "", false);
     feed(&mut cli(), "", false);
+}
+
+#[test]
+fn tcp_options_and_offline_mode() {
+    let tcp = ["--tcp", "--ca-file", "/missing/ca"];
+    let mut cmd = cli();
+    cmd.env_clear().args(tcp).arg("--dry-run");
+    let out = feed(
+        cmd.args(["--password-file", "/missing/password"]),
+        "1,a\n",
+        true,
+    );
+    assert_eq!(out.stdout, b"read=1 accepted=1 rejected=0 committed=0\n");
+    feed(
+        cli()
+            .env_clear()
+            .args(tcp)
+            .args(["--dry-run", "--password-env"]),
+        "1,b\n",
+        true,
+    );
+    for invalid in [
+        vec!["--tcp"],
+        vec!["--tcp", "--password-env"],
+        tcp.to_vec(),
+        vec!["--password-env"],
+        vec!["--ca-file", "ca"],
+        vec![
+            "--tcp",
+            "--ca-file",
+            "ca",
+            "--password-env",
+            "--password-file",
+            "file",
+        ],
+    ] {
+        feed(cli().arg("--dry-run").args(invalid), "", false);
+    }
 }
 
 #[test]
@@ -188,4 +229,38 @@ fn live() {
         fs::remove_file(&log).unwrap();
     }
     assert_eq!(count(&mut db), 5006);
+    db.batch_execute(r#"DROP TRIGGER stop ON "Test"."a""b""#)
+        .unwrap();
+    let full: String = (6000..10096).map(|i| format!("{i},old\n")).collect();
+    let data = format!("{full}bad,\"x\r\ny\"\r\n10096\n10097,\"\"\n10098,\n");
+    feed(&mut command(), &data, false);
+    assert_eq!(count(&mut db), 5006);
+    let out = feed(&mut tolerant("2"), &data, true);
+    assert_eq!(
+        out.stdout,
+        b"read=4100 accepted=4098 rejected=2 committed=4098\n"
+    );
+    let rejected: Vec<serde_json::Value> = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(rejected.len(), 2);
+    assert_eq!(rejected[0]["line"], 4097);
+    assert_eq!(rejected[0]["raw"], "bad,\"x\r\ny\"\r\n");
+    assert_eq!(rejected[1]["line"], 4099);
+    assert_eq!(rejected[1]["raw"], "10096\n");
+    let exact: bool = db
+        .query_one(
+            r#"SELECT count(*) = 4098 AND bool_and(note IS NOT DISTINCT FROM
+           CASE WHEN id < 10096 THEN 'old' WHEN id = 10097 THEN '' END)
+           FROM "Test"."a""b" WHERE id >= 6000"#,
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert!(exact);
 }
+
+#[path = "cli/control.rs"]
+mod control;

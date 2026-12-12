@@ -1,0 +1,199 @@
+use anyhow::{Context, Result, anyhow, ensure};
+use postgres::{
+    Client, Config, NoTls,
+    config::{ChannelBinding, SslMode},
+};
+use rustls::{
+    ClientConfig, RootCertStore,
+    pki_types::{CertificateDer, ServerName, pem::PemObject},
+};
+use std::{
+    env,
+    fs::OpenOptions,
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::Duration,
+};
+use tokio_postgres_rustls::MakeRustlsConnect;
+
+#[derive(clap::Args)]
+pub struct Connection {
+    /// Use verified TLS and SCRAM over TCP to PGHOST (10 second connection deadline)
+    #[arg(long, requires = "ca_file", requires = "credential")]
+    tcp: bool,
+    /// Trusted PEM root certificates for TCP
+    #[arg(long, requires = "tcp")]
+    ca_file: Option<PathBuf>,
+    /// Read a single password from a private regular file
+    #[arg(long, group = "credential", requires = "tcp")]
+    password_file: Option<PathBuf>,
+    /// Read the password from PGBULK_PASSWORD
+    #[arg(long, group = "credential", requires = "tcp")]
+    password_env: bool,
+}
+
+fn private_password(path: &Path) -> Result<String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .context("cannot open password file")?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.mode() & 0o077 == 0,
+        "password file must be a private regular file (chmod 600)"
+    );
+    let mut value = String::new();
+    file.take(4097)
+        .read_to_string(&mut value)
+        .context("cannot read UTF-8 password file")?;
+    ensure!(value.len() <= 4096, "password file too large");
+    if value.ends_with('\n') {
+        value.pop();
+        if value.ends_with('\r') {
+            value.pop();
+        }
+    }
+    Ok(value)
+}
+
+fn tls(path: &Path) -> Result<MakeRustlsConnect> {
+    let mut roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(path).context("cannot open CA file")? {
+        roots
+            .add(cert.context("invalid PEM certificate")?)
+            .context("invalid CA certificate")?;
+    }
+    ensure!(!roots.is_empty(), "no certificates in CA file");
+    let config =
+        ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    Ok(MakeRustlsConnect::new(config))
+}
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+#[test]
+fn password_file_rules() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("secret");
+    let link = dir.path().join("link");
+    std::fs::write(&file, " spaces retained \r\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(private_password(&file).unwrap(), " spaces retained ");
+    symlink(&file, &link).unwrap();
+    assert!(private_password(&link).is_err());
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(private_password(&file).is_err());
+}
+
+// Keep server text and the driver's source chain out of CLI diagnostics.
+fn connection_error(error: postgres::Error) -> anyhow::Error {
+    use rustls::CertificateError;
+    use std::error::Error;
+    if error.code() == Some(&postgres::error::SqlState::INVALID_PASSWORD) {
+        return anyhow!("SCRAM authentication failed (28P01)");
+    }
+    let tls_error = error
+        .source()
+        .and_then(|e| e.downcast_ref::<std::io::Error>())
+        .and_then(|e| e.get_ref())
+        .and_then(|e| e.downcast_ref::<rustls::Error>());
+    match tls_error {
+        Some(rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)) => {
+            anyhow!("TLS certificate issuer is not trusted by the supplied CA")
+        }
+        Some(rustls::Error::InvalidCertificate(
+            CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
+        )) => anyhow!("TLS certificate name does not match PGHOST"),
+        Some(rustls::Error::InvalidCertificate(_)) => {
+            anyhow!("TLS certificate verification failed")
+        }
+        _ => anyhow!(
+            "TCP connection failed: {error} (check host, port, server TLS support and SCRAM channel binding)"
+        ),
+    }
+}
+
+impl Connection {
+    fn connect_tcp(&self, mut config: Config) -> Result<Client> {
+        let host = env::var("PGHOST").context("set PGHOST to a DNS name or IP address")?;
+        ServerName::try_from(host.as_str()).context("invalid TCP host")?;
+        let tls = tls(self.ca_file.as_deref().context("missing CA file")?)?;
+        let password = if self.password_env {
+            env::var("PGBULK_PASSWORD")
+                .map_err(|_| anyhow!("missing or invalid PGBULK_PASSWORD"))?
+        } else {
+            private_password(
+                self.password_file
+                    .as_deref()
+                    .context("missing password file")?,
+            )?
+        };
+        ensure!(
+            !password.is_empty() && !password.contains(['\0', '\r', '\n']),
+            "expected one nonempty password"
+        );
+        config
+            .host(&host)
+            .ssl_mode(SslMode::Require)
+            .channel_binding(ChannelBinding::Require)
+            .password(password);
+
+        // The driver's socket timeout does not cover DNS, TLS or authentication.
+        // Only this CLI's main thread can start a transaction after receiving the client.
+        let (send, recv) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(config.connect(tls));
+        });
+        recv.recv_timeout(TIMEOUT)
+            .context("TCP connection failed or timed out (10s)")?
+            .map_err(connection_error)
+    }
+
+    pub fn connect(&self) -> Result<Client> {
+        let port = env::var_os("PGPORT")
+            .map(|p| {
+                p.into_string()
+                    .map_err(|_| anyhow!("invalid port"))?
+                    .parse::<u16>()
+                    .context("invalid port")
+            })
+            .transpose()?
+            .unwrap_or(5432);
+        ensure!(port > 0, "invalid port");
+        let mut config = Config::new();
+        config
+            .port(port)
+            .connect_timeout(TIMEOUT)
+            .user(&env::var("PGUSER").context("set PGUSER")?)
+            .dbname(&env::var("PGDATABASE").context("set PGDATABASE")?)
+            .options("-c search_path=pg_catalog")
+            .notice_callback(|_| {});
+        let mut client = if self.tcp {
+            self.connect_tcp(config)?
+        } else {
+            let socket = PathBuf::from(
+                env::var_os("PGHOST").context("set PGHOST to a trusted socket directory")?,
+            );
+            ensure!(
+                socket.is_absolute(),
+                "PGHOST must be an absolute Unix socket directory"
+            );
+            config.host_path(socket).connect(NoTls)?
+        };
+        ensure!(
+            client
+                .query_one("SHOW server_encoding", &[])?
+                .get::<_, String>(0)
+                == "UTF8",
+            "UTF8 database required"
+        );
+        Ok(client)
+    }
+}

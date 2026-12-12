@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+set +x
+set -euo pipefail
+umask 077
+cargo build --locked
+bin=${CARGO_TARGET_DIR:-target}/debug/pg-bulkload-rust
+root=$(mktemp -d /tmp/pgbulk-tls.XXXXXXXX)
+data="$root/data"
+cleanup() {
+    if [[ -f "$data/postmaster.pid" ]]; then
+        pg_ctl -D "$data" -m immediate -w stop || return 1
+    fi
+    rm -rf "$root"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+
+for ca in ca other; do
+    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 -subj "/CN=$ca" \
+        -addext 'basicConstraints=critical,CA:TRUE' \
+        -keyout "$root/$ca.key" -out "$root/$ca.pem" 2>"$root/key.log"
+done
+openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost \
+    -keyout "$root/server.key" -out "$root/server.csr" 2>"$root/key.log"
+printf '%s\n' 'subjectAltName=DNS:localhost' 'extendedKeyUsage=serverAuth' >"$root/extensions"
+openssl x509 -req -sha256 -days 1 -in "$root/server.csr" -CA "$root/ca.pem" \
+    -CAkey "$root/ca.key" -set_serial 1 -extfile "$root/extensions" -out "$root/server.pem"
+
+export PGHOST=localhost PGUSER=importer PGDATABASE=postgres
+PGPORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+export PGPORT
+initdb --no-locale -E UTF8 -U admin --auth-local=trust --auth-host=reject -D "$data" >/dev/null
+# Permit SCRAM even without TLS so a client downgrade would be observable.
+printf '%s\n' 'local all admin trust' 'host postgres importer 127.0.0.1/32 scram-sha-256' \
+    'host postgres importer ::1/128 scram-sha-256' >"$data/pg_hba.conf"
+printf '%s\n' "listen_addresses='127.0.0.1,::1'" "port=$PGPORT" "unix_socket_directories='$root'" \
+    "ssl_cert_file='$root/server.pem'" "ssl_key_file='$root/server.key'" \
+    "password_encryption='scram-sha-256'" "log_min_error_statement=panic" >>"$data/postgresql.conf"
+start() {
+    pg_ctl -D "$data" -l "$root/server.log" -o "-c ssl=$1" -w start
+}
+sql() {
+    env -i PATH="$PATH" psql -XAtq -v ON_ERROR_STOP=1 -h "$root" -p "$PGPORT" -U admin -d postgres "$@"
+}
+start on
+postgres --version
+openssl rand -hex 32 >"$root/password"
+openssl rand -hex 32 >"$root/wrong"
+printf "CREATE ROLE importer LOGIN PASSWORD '%s';\n" "$(cat "$root/password")" | sql 2>"$root/setup.log"
+sql -c 'CREATE FUNCTION ssl_is_used() RETURNS boolean LANGUAGE sql AS $$
+    SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid()
+$$;
+CREATE TABLE public.notes (
+    id integer PRIMARY KEY, note text,
+    encrypted boolean DEFAULT public.ssl_is_used()
+);'
+sql -c 'GRANT INSERT(id,note) ON public.notes TO importer'
+args=(--tcp --schema public --table notes --column id --column note)
+load() {
+    "$bin" "$@" >>"$root/output" 2>>"$root/errors"
+}
+good=(--ca-file "$root/ca.pem" --password-file "$root/password")
+load "${args[@]}" "${good[@]}" --header examples/data.csv
+grep -q 'read=4 accepted=4 rejected=0 committed=4' "$root/output"
+[[ $(sql -c "SELECT count(*)=4 AND bool_and(encrypted IS TRUE) AND
+    array_agg(note ORDER BY id) IS NOT DISTINCT FROM
+    ARRAY['你好, \"Rust\"', NULL, '', E'第一行\\n第二行'] AND
+    array_agg(id ORDER BY id)=ARRAY[1,2,3,4] FROM notes") == t ]]
+sql -c 'TRUNCATE notes'
+printf '5,ok\nbad,rejected\n' | PGBULK_PASSWORD="$(cat "$root/password")" \
+    load "${args[@]}" --ca-file "$root/ca.pem" --password-env --max-errors 1 --rejects "$root/rejects"
+[[ $(sql -c 'SELECT id FROM notes') == 5 ]]
+grep -q 22P02 "$root/rejects"
+cat "$root/errors" >>"$root/output"
+sql -c 'TRUNCATE notes'
+awk 'BEGIN {for (i=1;i<=4096;i++) print i ",ok"; print "bad,abort"}' >"$root/batch"
+fail_load() {
+    local pattern=$1
+    shift
+    : >"$root/errors"
+    if load "${args[@]}" "$@"; then
+        echo "unexpected import success" >&2
+        exit 1
+    fi
+    grep -q "$pattern" "$root/errors"
+    cat "$root/errors" >>"$root/output"
+    [[ $(sql -c 'SELECT count(*) FROM notes') == 0 ]]
+}
+fail_load 22P02 "${good[@]}" "$root/batch"
+printf '6,test\n' >"$root/input"
+fail_load 'issuer' --ca-file "$root/other.pem" --password-file "$root/password" "$root/input"
+PGHOST=127.0.0.1 fail_load 'does not match' "${good[@]}" "$root/input"
+fail_load 28P01 --ca-file "$root/ca.pem" --password-file "$root/wrong" "$root/input"
+pg_ctl -D "$data" -m fast -w stop
+start off
+fail_load 'TLS handshake' "${good[@]}" "$root/input"
+if grep -Fq -f "$root/password" -f "$root/wrong" "$root/output" "$root/rejects" "$root/server.log" "$root/setup.log"; then
+    echo 'credential leak' >&2
+    exit 1
+fi
+echo 'Verified TLS, SCRAM, field values, rejects, rollback and connection failures'

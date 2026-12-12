@@ -5,14 +5,24 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [16, 17]
     steps:
       - uses: actions/checkout@v4
       - name: Select Rust and PostgreSQL tools
         run: |
           rustup toolchain install 1.94.0 --profile minimal --component rustfmt,clippy
           echo 'RUSTUP_TOOLCHAIN=1.94.0' >> "$GITHUB_ENV"
-          echo '/usr/lib/postgresql/16/bin' >> "$GITHUB_PATH"
+          if ! test -x /usr/lib/postgresql/${{ matrix.pg }}/bin/initdb; then
+            sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+            sudo apt-get install -y postgresql-${{ matrix.pg }}
+          fi
+          echo '/usr/lib/postgresql/${{ matrix.pg }}/bin' >> "$GITHUB_PATH"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - run: shellcheck tests/*.sh
       - run: bash tests/postgres.sh
+      - run: bash tests/tls.sh
