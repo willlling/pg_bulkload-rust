@@ -46,7 +46,10 @@ struct Args {
     /// Skip one logical header after checking its field count
     #[arg(long)]
     header: bool,
-    /// Validate CSV and width offline
+    /// PostgreSQL date input order during COPY (server inherits the connection setting)
+    #[arg(long, value_enum, default_value = "ymd")]
+    date_order: date_order::DateOrder,
+    /// Validate CSV and width offline without server type conversion
     #[arg(long, conflicts_with = "rejects")]
     dry_run: bool,
     /// Maximum tolerated rejects, including width errors
@@ -92,7 +95,10 @@ struct Stats {
     accepted: u64,
 }
 
+mod date_order;
+
 struct Load {
+    date_order: date_order::DateOrder,
     sql: String,
     limit: u64,
     log: Option<File>,
@@ -197,6 +203,10 @@ impl Load {
         width: usize,
         header: bool,
     ) -> Result<()> {
+        // Set once before any batch savepoint, so retries inherit the same order.
+        if let Some(t) = tx.as_deref_mut() {
+            self.date_order.apply(t)?;
+        }
         if header {
             ensure!(
                 records.next()?.context("missing header")?.width == width,
@@ -300,6 +310,7 @@ fn run(args: Args) -> Result<()> {
         limit: args.max_errors.unwrap_or(0),
         log,
         stats: Stats::default(),
+        date_order: args.date_order,
     };
     let mut tx = client.as_mut().map(Client::transaction).transpose()?;
     let result = load.stream(tx.as_mut(), records, args.column.len(), args.header);
