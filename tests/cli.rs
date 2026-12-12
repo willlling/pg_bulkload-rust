@@ -7,6 +7,9 @@ use std::{
 };
 use tempfile::tempdir;
 
+#[path = "cli/budgets.rs"]
+mod budgets;
+
 fn cli() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_pg-bulkload-rust"));
     cmd.args([
