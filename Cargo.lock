@@ -473,6 +473,7 @@ dependencies = [
  "anyhow",
  "clap",
  "postgres",
+ "rustix",
  "serde_json",
  "tempfile",
 ]

@@ -12,6 +12,8 @@ use std::{
     path::PathBuf,
 };
 
+mod control;
+
 #[derive(Parser)]
 #[command(
     version,
@@ -19,9 +21,9 @@ use std::{
 )]
 struct Args {
     #[arg(long)]
-    schema: String,
-    #[arg(long)]
-    table: String,
+    schema: Option<String>,
+    #[arg(long, required_unless_present = "control", requires = "schema")]
+    table: Option<String>,
     /// Target columns in input order. Repeat for each field.
     #[arg(long, required = true)]
     column: Vec<String>,
@@ -50,6 +52,9 @@ struct Args {
     /// Create a private JSON Lines file
     #[arg(long, requires = "max_errors")]
     rejects: Option<PathBuf>,
+    /// Restricted CSV control file. Requires explicit WRITER=BUFFERED for COPY.
+    #[arg(long, conflicts_with_all = ["schema", "table", "input", "delimiter", "quote", "escape", "null", "header"])]
+    control: Option<PathBuf>,
 }
 
 fn ident(s: &str) -> Result<String> {
@@ -60,20 +65,19 @@ fn ident(s: &str) -> Result<String> {
     Ok(format!("\"{}\"", s.replace('"', "\"\"")))
 }
 
-fn statement(args: &Args) -> Result<String> {
+fn statement(columns: &[String], schema: &str, table: &str) -> Result<String> {
     ensure!(
-        args.column.iter().collect::<HashSet<_>>().len() == args.column.len(),
+        columns.iter().collect::<HashSet<_>>().len() == columns.len(),
         "duplicate column"
     );
-    let columns = args
-        .column
+    let columns = columns
         .iter()
         .map(|s| ident(s))
         .collect::<Result<Vec<_>>>()?;
     Ok(format!(
         "COPY {}.{} ({}) FROM STDIN WITH (FORMAT csv, ENCODING 'UTF8')",
-        ident(&args.schema)?,
-        ident(&args.table)?,
+        ident(schema)?,
+        ident(table)?,
         columns.join(",")
     ))
 }
@@ -258,12 +262,31 @@ impl Load {
 }
 
 fn run(args: Args) -> Result<()> {
-    let sql = statement(&args)?;
-    let dialect = Dialect::new(args.delimiter, args.quote, args.escape, args.null)?;
-    let reader: Box<dyn BufRead> = if args.input.as_os_str() == "-" {
-        Box::new(io::stdin().lock())
+    let source = if let Some(path) = &args.control {
+        control::parse(path)?
     } else {
-        Box::new(BufReader::new(File::open(args.input)?))
+        control::Source {
+            schema: args.schema.context("missing schema")?,
+            table: args.table.context("missing table")?,
+            dialect: Dialect::new(args.delimiter, args.quote, args.escape, args.null)?,
+            file: (args.input.as_os_str() != "-")
+                .then(|| File::open(args.input))
+                .transpose()?,
+            skip: 0,
+            limit: u64::MAX,
+        }
+    };
+    let sql = statement(&args.column, &source.schema, &source.table)?;
+    if let Some(path) = &args.rejects {
+        ensure!(
+            matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound),
+            "rejects path must be new"
+        );
+    }
+    let dialect = source.dialect;
+    let reader: Box<dyn BufRead> = match source.file {
+        None => Box::new(io::stdin().lock()),
+        Some(file) => Box::new(BufReader::new(file)),
     };
     let records = Records::new(reader, dialect);
     let mut client = if args.dry_run { None } else { Some(connect()?) };
@@ -277,6 +300,7 @@ fn run(args: Args) -> Result<()> {
                 .open(p)
         })
         .transpose()?;
+    let records = records.window(source.skip, source.limit);
     let mut load = Load {
         sql,
         limit: args.max_errors.unwrap_or(0),

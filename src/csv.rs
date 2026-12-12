@@ -49,6 +49,8 @@ pub struct Records<R: BufRead> {
     input: Peekable<Bytes<R>>,
     line: u64,
     dialect: Dialect,
+    skip: u64,
+    remaining: u64,
 }
 
 impl<R: BufRead> Records<R> {
@@ -57,6 +59,8 @@ impl<R: BufRead> Records<R> {
             input: reader.bytes().peekable(),
             line: 1,
             dialect,
+            skip: 0,
+            remaining: u64::MAX,
         }
     }
 
@@ -73,7 +77,27 @@ impl<R: BufRead> Records<R> {
         Ok(b)
     }
 
+    pub fn window(mut self, skip: u64, limit: u64) -> Self {
+        self.skip = skip;
+        self.remaining = limit;
+        self
+    }
+
     pub fn next(&mut self) -> Result<Option<Row>> {
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        while self.skip > 0 {
+            if self.record()?.is_none() {
+                return Ok(None);
+            }
+            self.skip -= 1;
+        }
+        self.remaining -= 1;
+        self.record()
+    }
+
+    fn record(&mut self) -> Result<Option<Row>> {
         let line = self.line;
         self.read()
             .with_context(|| format!("CSV starting at line {line}"))

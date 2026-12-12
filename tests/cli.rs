@@ -186,3 +186,6 @@ fn live() {
     }
     assert_eq!(count(&mut db), 5006);
 }
+
+#[path = "cli/control.rs"]
+mod control;
