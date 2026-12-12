@@ -126,6 +126,11 @@ fn invalid_controls_fail_before_connect_without_echo() {
         assert!(!rejects.exists());
     };
     for extra in [
+        r#"NULL="secret\\N""#,
+        r#"NULL="secret\\\N""#,
+        r#"NULL="secret\""#,
+        r#"NULL="secret\"a""#,
+        r#"NULL="secret""b""#,
         "type=fixed",
         "TYPE=FUNCTION",
         "encoding=secret",
@@ -172,6 +177,9 @@ fn invalid_controls_fail_before_connect_without_echo() {
         check(format!("INPUT=stdin\nWRITER=BUFFERED\nTABLE={table}").as_bytes());
     }
     for input in [
+        r#""da""ta""#,
+        r#""da\\ta""#,
+        r#""da\"ta""#,
         "/secret",
         "../secret",
         "link",
@@ -351,6 +359,18 @@ fn buffered_boundaries() {
     };
     let multiline = "1,\"a\nb\"\n2,c\n3,d";
     for (options, data, reason) in [
+        (r#"NULL="\\N""#, "1,\\N\n2,\\\\N\n", "backslash"),
+        (
+            "QUOTE=|\nESCAPE=|\nNULL=\"a\"\"b\"",
+            "1,a\"b\n2,ab\n",
+            "embedded quote",
+        ),
+        ("SKIP=2\nLIMIT=1", "1,\"a\rb\"\n2,c\n3,d\n", "bare CR"),
+        (
+            "OFFSET=3\nLOAD=1",
+            "0,a\r\n1,\"a\r\r\nb\"\n2,c\n3,d",
+            "bare CR",
+        ),
         ("QUOTE=|", "1,|a||b|", "ESCAPE"),
         ("QUOTE=|", "1,|a\"\"b|", "ESCAPE"),
         ("SKIP=1\nLIMIT=1", multiline, "SKIP"),
@@ -394,6 +414,21 @@ fn buffered_boundaries() {
     }
     let mut expected = Vec::new();
     for (options, data, rows) in [
+        (
+            r#"NULL="\N" # literal"#,
+            "17,\\N\n18,\\\\N\n19,\"\\N\"",
+            vec![(17, None), (18, Some(r"\\N")), (19, Some(r"\N"))],
+        ),
+        (
+            "QUOTE=|\nESCAPE=|\nNULL=ab",
+            "20,a\"b\n21,ab",
+            vec![(20, Some("a\"b")), (21, None)],
+        ),
+        (
+            "SKIP=0\nLIMIT=1",
+            "22,\"a\rb\"\n23,x",
+            vec![(22, Some("a\rb"))],
+        ),
         ("SKIP=2\nLIMIT=1", multiline, vec![(2, Some("c"))]),
         (
             "NULL=\"\"",

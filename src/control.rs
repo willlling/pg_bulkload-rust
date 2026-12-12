@@ -71,8 +71,7 @@ fn input(dir: &Path, name: &str, control: &File) -> Result<Option<File>> {
 
 fn value(text: &str) -> Result<String> {
     let text = text.trim_start();
-    let q = '"';
-    if !text.starts_with(q) {
+    if !text.starts_with('"') {
         let s = text.split('#').next().unwrap().trim_end();
         ensure!(!s.contains(['"', '=']), "invalid bare value");
         // A single quote is data, including in NULL='NA'. Reject partial
@@ -85,23 +84,21 @@ fn value(text: &str) -> Result<String> {
         }
         return Ok(s.to_owned());
     }
-    let mut chars = text[1..].chars();
-    let mut out = String::new();
-    while let Some(c) = chars.next() {
-        if c == q && !chars.as_str().starts_with(q) {
-            let tail = chars.as_str().trim_start();
-            ensure!(
-                tail.is_empty() || tail.starts_with('#'),
-                "unexpected text after value"
-            );
-            return Ok(out);
-        }
-        if c == q {
-            chars.next();
-        }
-        out.push(c);
-    }
-    bail!("unterminated value")
+    // Control values are not CSV fields. Never decode a second spelling
+    // into a different input path or NULL marker.
+    let (literal, tail) = text[1..]
+        .split_once('"')
+        .context("unterminated control value")?;
+    ensure!(
+        !literal.contains("\\\\") && !literal.ends_with('\\'),
+        "ambiguous backslash in quoted control value"
+    );
+    let tail = tail.trim_start();
+    ensure!(
+        tail.is_empty() || tail.starts_with('#'),
+        "embedded quote or unexpected text after quoted control value"
+    );
+    Ok(literal.to_owned())
 }
 
 fn number(s: &str) -> Result<u64> {
