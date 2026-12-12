@@ -1,5 +1,5 @@
 use super::{Command, Config, NoTls, Stdio, Write, feed, fs, tempdir};
-use std::{os::unix::fs::symlink, path::Path, thread, time::Duration};
+use std::{io::pipe, os::unix::fs::symlink, path::Path, process::Output, thread, time::Duration};
 
 const STDIN: &str = "WRITER=BUFFERED\nINPUT=stdin\nOUTPUT=public.ctl\n";
 
@@ -12,12 +12,27 @@ fn command(path: &Path) -> Command {
     cmd
 }
 
+// LIMIT=0 and invalid controls can exit before the parent gets to write.
+// Queue these tiny fixtures while we still own the read end.
+fn preloaded(cmd: &mut Command, data: &[u8], success: bool) -> Output {
+    assert!(data.len() <= 512);
+    let (reader, mut writer) = pipe().unwrap();
+    writer.write_all(data).unwrap();
+    drop(writer);
+    let out = cmd.stdin(reader).output().unwrap();
+    assert_eq!(out.status.success(), success, "{out:?}");
+    out
+}
+
 #[test]
 fn offline_windows() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("load.ctl");
+    fs::write(&path, format!("{STDIN}SKIP=1\nLIMIT=0")).unwrap();
+    let out = preloaded(command(&path).arg("--dry-run"), b"\"broken", true);
+    assert_eq!(out.stdout, b"read=0 accepted=0 rejected=0 committed=0\n");
+
     for (options, data, count) in [
-        ("LIMIT=0", "\"broken", 0),
         ("SKIP=0\nLIMIT=INFINITE", "1,ok\n2,ok", 2),
         ("OFFSET=1\nLOAD=1", "\"a\nb\"\n1,好\n\"broken", 1),
         ("SKIP=2", "1,a\n2,b", 0),
@@ -30,34 +45,52 @@ fn offline_windows() {
             format!("read={count} accepted={count} rejected=0 committed=0\n").as_bytes()
         );
     }
-    feed(command(&path).arg("--dry-run"), "\"broken", false);
+    // The same malformed tail must fail when it falls inside the window.
+    fs::write(&path, format!("{STDIN}OFFSET=1\nLOAD=2")).unwrap();
+    let out = feed(
+        command(&path).arg("--dry-run"),
+        "\"a\nb\"\n1,好\n\"broken",
+        false,
+    );
+    let msg = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        msg.contains("CSV starting at line 4") && msg.contains("unclosed quoted field"),
+        "{msg}"
+    );
+    let out = feed(command(&path).arg("--dry-run"), "\"broken", false);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("CSV starting at line 1"));
 }
 
 #[test]
 fn bounded_pipe_does_not_wait_for_eof() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("load.ctl");
-    fs::write(&path, format!("{STDIN}LIMIT=1")).unwrap();
-    let mut child = command(&path)
-        .arg("--dry-run")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut writer = child.stdin.take().unwrap();
-    writer.write_all(b"1,ok\n").unwrap();
-    for _ in 0..500 {
-        if child.try_wait().unwrap().is_some() {
-            let out = child.wait_with_output().unwrap();
-            assert!(out.status.success());
-            assert_eq!(out.stdout, b"read=1 accepted=1 rejected=0 committed=0\n");
-            return;
+    'cases: for (limit, data) in [(0, ""), (1, "1,\"a\nb\"\n")] {
+        fs::write(&path, format!("{STDIN}LIMIT={limit}")).unwrap();
+        let mut child = command(&path)
+            .arg("--dry-run")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut writer = child.stdin.take().unwrap();
+        writer.write_all(data.as_bytes()).unwrap();
+        for _ in 0..500 {
+            if child.try_wait().unwrap().is_some() {
+                let out = child.wait_with_output().unwrap();
+                assert!(out.status.success());
+                assert_eq!(
+                    out.stdout,
+                    format!("read={limit} accepted={limit} rejected=0 committed=0\n").as_bytes()
+                );
+                continue 'cases;
+            }
+            thread::sleep(Duration::from_millis(10));
         }
-        thread::sleep(Duration::from_millis(10));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        panic!("LIMIT={limit} waited for EOF");
     }
-    child.kill().unwrap();
-    child.wait().unwrap();
-    panic!("waited for EOF");
 }
 
 #[test]
@@ -250,13 +283,14 @@ limit = 5
         "FILTER=secret()",
     ] {
         fs::write(&path, format!("{STDIN}{bad}")).unwrap();
-        feed(
+        let out = preloaded(
             live()
                 .args(["--max-errors", "1", "--rejects"])
                 .arg(&invalid_log),
-            "8,ok\n",
+            b"8,ok\n",
             false,
         );
+        assert!(!out.stderr.is_empty());
         assert!(!invalid_log.exists());
     }
     assert_eq!(
