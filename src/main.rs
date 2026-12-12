@@ -43,7 +43,7 @@ struct Args {
     header: bool,
     /// PostgreSQL date input order during COPY (server inherits the connection setting)
     #[arg(long, value_enum, default_value = "ymd")]
-    date_order: DateOrder,
+    date_order: date_order::DateOrder,
     /// Validate CSV and width offline without server type conversion
     #[arg(long, conflicts_with = "rejects")]
     dry_run: bool,
@@ -53,27 +53,6 @@ struct Args {
     /// Create a private JSON Lines file
     #[arg(long, requires = "max_errors")]
     rejects: Option<PathBuf>,
-}
-
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum DateOrder {
-    Ymd,
-    Mdy,
-    Dmy,
-    Server,
-}
-
-impl DateOrder {
-    fn apply(self, tx: &mut Transaction) -> Result<()> {
-        // Specify only the order, preserving the server's output style.
-        let sql = match self {
-            Self::Ymd => "SET LOCAL DateStyle = 'YMD'",
-            Self::Mdy => "SET LOCAL DateStyle = 'MDY'",
-            Self::Dmy => "SET LOCAL DateStyle = 'DMY'",
-            Self::Server => return Ok(()),
-        };
-        tx.batch_execute(sql).context("setting COPY date order")
-    }
 }
 
 fn ident(s: &str) -> Result<String> {
@@ -144,8 +123,10 @@ struct Stats {
     accepted: u64,
 }
 
+mod date_order;
+
 struct Load {
-    date_order: DateOrder,
+    date_order: date_order::DateOrder,
     sql: String,
     limit: u64,
     log: Option<File>,
