@@ -71,11 +71,20 @@ fn input(dir: &Path, name: &str, control: &File) -> Result<Option<File>> {
 
 fn value(text: &str) -> Result<String> {
     let text = text.trim_start();
-    let Some(q @ ('\'' | '"')) = text.chars().next() else {
+    let q = '"';
+    if !text.starts_with(q) {
         let s = text.split('#').next().unwrap().trim_end();
-        ensure!(!s.contains(['\'', '"', '=']), "invalid bare value");
+        ensure!(!s.contains(['"', '=']), "invalid bare value");
+        // A single quote is data, including in NULL='NA'. Reject partial
+        // wrappers (including an embedded comment) rather than guessing.
+        if s.starts_with('\'') && s.len() > 1 {
+            ensure!(
+                s.ends_with('\'') && !s[1..s.len() - 1].contains('\''),
+                "use double quotes around control values"
+            );
+        }
         return Ok(s.to_owned());
-    };
+    }
     let mut chars = text[1..].chars();
     let mut out = String::new();
     while let Some(c) = chars.next() {
@@ -109,7 +118,7 @@ fn identifier(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-pub fn parse(path: &Path) -> Result<Source> {
+pub fn parse(path: &Path, rejects: bool) -> Result<Source> {
     let file = File::from(open(path, READ, Mode::empty())?);
     ensure!(file.metadata()?.is_file(), "expected regular control file");
     let mut text = String::new();
@@ -168,9 +177,14 @@ pub fn parse(path: &Path) -> Result<Source> {
         identifier(schema) && identifier(table),
         "expected lowercase schema.table"
     );
+    let quote = get("QUOTE").unwrap_or("\"").parse()?;
+    ensure!(
+        quote == '"' || get("ESCAPE").is_some(),
+        "specify ESCAPE explicitly for a custom QUOTE"
+    );
     let dialect = Dialect::new(
         get("DELIMITER").unwrap_or(",").parse()?,
-        get("QUOTE").unwrap_or("\"").parse()?,
+        quote,
         get("ESCAPE").map(str::parse).transpose()?,
         get("NULL").unwrap_or("").to_owned(),
     )?;
@@ -178,7 +192,13 @@ pub fn parse(path: &Path) -> Result<Source> {
     let limit = match get("LIMIT") {
         None => u64::MAX,
         Some(s) if s.eq_ignore_ascii_case("INFINITE") => u64::MAX,
-        Some(s) => number(s)?,
+        Some(s) => {
+            ensure!(
+                !rejects,
+                "finite LIMIT cannot be combined with rejects; use LIMIT=INFINITE or omit error allowances"
+            );
+            number(s)?
+        }
     };
     let dir = path
         .parent()

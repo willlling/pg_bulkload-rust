@@ -263,7 +263,7 @@ impl Load {
 
 fn run(args: Args) -> Result<()> {
     let source = if let Some(path) = &args.control {
-        control::parse(path)?
+        control::parse(path, args.rejects.is_some())?
     } else {
         control::Source {
             schema: args.schema.context("missing schema")?,

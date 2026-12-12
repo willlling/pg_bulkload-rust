@@ -88,10 +88,17 @@ impl<R: BufRead> Records<R> {
             return Ok(None);
         }
         while self.skip > 0 {
-            if self.record()?.is_none() {
+            let Some(row) = self.record()? else {
                 return Ok(None);
-            }
-            self.skip -= 1;
+            };
+            // SKIP counts physical lines, but never resume inside a quoted field.
+            let lines = self.line - row.line + u64::from(!row.raw.ends_with(b"\n"));
+            ensure!(
+                self.skip >= lines,
+                "SKIP ends inside CSV record starting at line {}",
+                row.line
+            );
+            self.skip -= lines;
         }
         self.remaining -= 1;
         self.record()
