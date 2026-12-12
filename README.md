@@ -1,6 +1,6 @@
 # pg-bulkload-rust
 
-独立编写的 Rust 客户端，使用 PostgreSQL 驱动通过 `COPY FROM STDIN` 向已有表追加 UTF-8 CSV。参考 [ossc-db/pg_bulkload](https://github.com/ossc-db/pg_bulkload) 的[文件、stdin 与坏行处理场景](https://ossc-db.github.io/pg_bulkload/pg_bulkload.html)，CSV 语义参考 [PostgreSQL COPY](https://www.postgresql.org/docs/17/sql-copy.html)。不包含上游实现，不兼容其控制文件或全套命令行选项。无需扩展，不支持 DIRECT、绕过 WAL、直接操作数据库文件、自动建表或覆盖已有行。
+独立编写的 Rust 客户端，使用 PostgreSQL 驱动通过 `COPY FROM STDIN` 向已有表追加 UTF-8 CSV。参考 [ossc-db/pg_bulkload](https://github.com/ossc-db/pg_bulkload) 的[文件、stdin 与坏行处理场景](https://ossc-db.github.io/pg_bulkload/pg_bulkload.html)，CSV 语义参考 [PostgreSQL COPY](https://www.postgresql.org/docs/17/sql-copy.html)。不包含上游实现，通过 `--control` 支持[有限的 CSV 控制文件子集](docs/control.md)，要求显式选择 `WRITER=BUFFERED`，不兼容全套上游选项。无需扩展，不支持 DIRECT、绕过 WAL、直接操作数据库文件、自动建表或覆盖已有行。
 
 ## 快速开始
 

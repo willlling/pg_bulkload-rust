@@ -591,6 +591,7 @@ dependencies = [
  "clap",
  "libc",
  "postgres",
+ "rustix",
  "rustls",
  "serde_json",
  "tempfile",

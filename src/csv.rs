@@ -49,6 +49,8 @@ pub struct Records<R: BufRead> {
     input: Peekable<Bytes<R>>,
     line: u64,
     dialect: Dialect,
+    skip: u64,
+    remaining: u64,
 }
 
 impl<R: BufRead> Records<R> {
@@ -57,6 +59,8 @@ impl<R: BufRead> Records<R> {
             input: reader.bytes().peekable(),
             line: 1,
             dialect,
+            skip: 0,
+            remaining: u64::MAX,
         }
     }
 
@@ -73,7 +77,43 @@ impl<R: BufRead> Records<R> {
         Ok(b)
     }
 
+    pub fn window(mut self, skip: u64, limit: u64) -> Self {
+        self.skip = skip;
+        self.remaining = limit;
+        self
+    }
+
     pub fn next(&mut self) -> Result<Option<Row>> {
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        while self.skip > 0 {
+            let Some(row) = self.record()? else {
+                return Ok(None);
+            };
+            // SKIP counts physical lines, but never resume inside a quoted field.
+            // Upstream SKIP treats a lone CR as a line break even inside
+            // quotes. Only LF and CRLF have unambiguous offsets here.
+            ensure!(
+                !row.raw
+                    .windows(2)
+                    .any(|pair| pair[0] == b'\r' && pair[1] != b'\n'),
+                "bare CR in SKIP record starting at line {}",
+                row.line
+            );
+            let lines = self.line - row.line + u64::from(!row.raw.ends_with(b"\n"));
+            ensure!(
+                self.skip >= lines,
+                "SKIP ends inside CSV record starting at line {}",
+                row.line
+            );
+            self.skip -= lines;
+        }
+        self.remaining -= 1;
+        self.record()
+    }
+
+    fn record(&mut self) -> Result<Option<Row>> {
         let line = self.line;
         self.read()
             .with_context(|| format!("CSV starting at line {line}"))
@@ -156,6 +196,25 @@ mod tests {
         Records::new(data, Dialect::new(',', '"', None, String::new())?)
             .next()?
             .context("no row")
+    }
+    #[test]
+    fn skip_across_reader_boundaries() {
+        for size in 1..=12 {
+            for newline in ["\n", "\r\n", "\r"] {
+                let data = format!("1,\"a{newline}b\"\r\n2,c\r\n3,d");
+                let reader = std::io::BufReader::with_capacity(size, data.as_bytes());
+                let mut records =
+                    Records::new(reader, Dialect::new(',', '"', None, String::new()).unwrap())
+                        .window(2, 1);
+                if newline == "\r" {
+                    assert!(records.next().is_err());
+                } else {
+                    let row = records.next().unwrap().unwrap();
+                    assert_eq!((row.line, row.raw.as_slice()), (3, &b"2,c\r\n"[..]));
+                    assert!(records.next().unwrap().is_none());
+                }
+            }
+        }
     }
     #[test]
     fn null_empty_and_terminator() {
