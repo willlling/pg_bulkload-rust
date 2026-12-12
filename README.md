@@ -4,7 +4,7 @@
 
 ## 快速开始
 
-在 Unix 上安装 Rust 1.94.0，先离线检查示例。预期读到 4 条数据，提交 0 条。
+在 Unix 上安装 Rust 1.94.0 和 C 构建工具（aws-lc-sys 在部分平台还需要 CMake），先离线检查示例。预期读到 4 条数据，提交 0 条。
 
 ```sh
 cargo build --locked
@@ -12,7 +12,7 @@ bin=target/debug/pg-bulkload-rust
 "$bin" --dry-run --schema public --table notes --column id --column note --header examples/data.csv
 ```
 
-真实写入仅支持受信任的本地 Unix 套接字和无需密码的认证（推荐 peer）。PGHOST 必须是可信的绝对目录，PGUSER、PGDATABASE 必填，PGPORT 默认 5432。数据库必须为 UTF8。使用有必要权限的普通角色，客户端将 search_path 固定为 pg_catalog。无 TCP、连接串或密码参数，不读取 PGPASSWORD 或 .pgpass。以下示例假设测试库 demo 和对应角色已存在，按本机环境替换目录和用户名。
+默认写入使用受信任的本地 Unix 套接字和无需密码的认证（推荐 peer）。PGHOST 必须是可信的绝对目录，PGUSER、PGDATABASE 必填，PGPORT 默认 5432。数据库必须为 UTF8。使用有必要权限的普通角色，客户端将 search_path 固定为 pg_catalog。不接受连接串或明文密码参数，不读取 PGPASSWORD 或 .pgpass。以下示例假设测试库 demo 和对应角色已存在，按本机环境替换目录和用户名。
 
 ```sh
 export PGHOST=/var/run/postgresql PGDATABASE=demo PGUSER="$(id -un)"
@@ -26,6 +26,22 @@ printf '%s\n' '5;NULL' 'bad;无效编号' '6;"NULL"' |
 ```
 
 第二次导入应显示 `read=3 accepted=2 rejected=1 committed=2`。编号 5 的 note 为 NULL，编号 6 的 note 为文本 NULL。文件参数省略或为 `-` 时读取 stdin。
+
+## TCP、证书与密码
+
+显式传入 `--tcp`，将 PGHOST 设为一个与服务证书 SAN 匹配的 DNS 名称或 IP 地址（IP 必须有对应的 IP SAN）。以下示例假设已由管理员配置好服务器、可信 CA 文件、私有密码文件和目标表。普通登录角色只需连接数据库、使用 schema 和插入指定列的权限。默认值使用序列等对象时可能还需相应权限。
+
+```sh
+PGHOST=db.example.org PGPORT=5432 PGDATABASE=demo PGUSER=importer \
+  "$bin" --tcp --ca-file /secure/db-ca.pem --password-file /secure/importer.pass \
+  --schema public --table notes --column id --column note --header examples/data.csv
+```
+
+- TCP 强制 TLS。rustls 仅信任 `--ca-file` 指定的 PEM 根证书，校验证书链、有效期和主机名。无明文回退，不使用系统根库、客户端证书或吊销列表。请保护 CA 文件及其父目录。PGSSLMODE 不改变行为。
+- 服务端应配置 `hostssl`、`scram-sha-256` 和 SCRAM 密码验证器。驱动强制通道绑定（SCRAM-SHA-256-PLUS），拒绝 trust、明文口令、MD5 和无通道绑定的认证。需要驱动支持的证书签名算法（如 RSA SHA-256），不适用于中途终止 TLS 且不支持相同通道绑定的代理。
+- 两个密码来源必须且只能选一个。优先用私有目录中的普通文件（0600 或 0400，拒绝末级符号链接和组或其他用户权限），最多 4096 字节，允许一个末尾 LF 或 CRLF。也可将示例的 `--password-file /secure/importer.pass` 换为 `--password-env`，由密钥管理工具预先注入 `PGBULK_PASSWORD`。环境变量可能被同权限进程读取。密码为非空 UTF-8 单行，保留空格，禁止 NUL。不要把密码写在命令里或启用 shell 跟踪。
+- TCP 从解析主机到认证完成总计限时 10 秒，包含所有地址尝试。文件读取、认证后的查询、COPY 和提交不受此期限约束。连接失败时先检查主机与端口、TLS、CA 与证书名称，28P01 表示凭据无效。不会输出服务端认证错误详情。
+- `--dry-run` 仍检查选项组合，但不读取连接环境、证书或密码文件，不解析主机或连接数据库。
 
 ## CSV 约定
 
@@ -52,6 +68,10 @@ cargo fmt --all -- --check
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 bash tests/postgres.sh
+bash tests/tls.sh
 ```
 
-最后一条需要非 root 用户及 PATH 内同版本的 initdb、pg_ctl 和 postgres。本地使用 PostgreSQL 17.9，CI 使用 Ubuntu 24.04 的 PostgreSQL 16。脚本在私有临时目录初始化独立集群，禁用 TCP，仅对该目录下的套接字启用 trust。脚本单独执行默认跳过的 live 测试，退出时停库并删除集群。覆盖字段精确值、文件与 stdin、跨批次回滚、拒绝记录、超限、离线检查、触发器吞行和模拟系统错误。
+两个脚本均需非 root 用户和 PATH 中的 initdb、pg_ctl、postgres，TLS 脚本另需支持 SSL 的 PostgreSQL、psql、Python 3 和 OpenSSL（支持 -addext）。CI 覆盖 PostgreSQL 16 和 17。脚本在私有临时目录创建独立集群，退出时停库并清理。
+
+- `postgres.sh` 禁用 TCP，仅在私有套接字上启用 trust，执行默认跳过的 live 测试，包括跨批回滚、隔离、超限、触发器吞行及模拟系统错误。
+- `tls.sh` 只监听回环地址，生成临时 CA、服务证书和一次性 SCRAM 用户，通过 pg_stat_ssl 记录导入会话的加密状态。验证字段精确值、两种密码来源、隔离和严格回滚，检查错误 CA、名称不匹配、错误密码与无 TLS 服务均失败且无写入，并扫描输出、拒绝文件和服务日志中的测试密码。

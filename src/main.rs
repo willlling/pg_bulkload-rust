@@ -1,11 +1,11 @@
+mod connection;
 mod csv;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use csv::{Dialect, MAX_BYTES, Records, Row};
-use postgres::{Client, NoTls, Transaction};
+use postgres::{Client, Transaction};
 use std::{
     collections::HashSet,
-    env,
     fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, Write},
     os::unix::fs::OpenOptionsExt,
@@ -15,9 +15,11 @@ use std::{
 #[derive(Parser)]
 #[command(
     version,
-    about = "Stream UTF-8 CSV into PostgreSQL over a trusted local socket"
+    about = "Stream UTF-8 CSV into PostgreSQL over a trusted socket or verified TLS"
 )]
 struct Args {
+    #[command(flatten)]
+    connection: connection::Connection,
     #[arg(long)]
     schema: String,
     #[arg(long)]
@@ -76,41 +78,6 @@ fn statement(args: &Args) -> Result<String> {
         ident(&args.table)?,
         columns.join(",")
     ))
-}
-
-fn connect() -> Result<Client> {
-    let socket =
-        PathBuf::from(env::var_os("PGHOST").context("set PGHOST to a trusted socket directory")?);
-    ensure!(
-        socket.is_absolute(),
-        "PGHOST must be an absolute Unix socket directory"
-    );
-    let port = env::var_os("PGPORT")
-        .map(|p| {
-            p.into_string()
-                .map_err(|_| anyhow::anyhow!("invalid port"))?
-                .parse::<u16>()
-                .context("invalid port")
-        })
-        .transpose()?
-        .unwrap_or(5432);
-    let mut config = postgres::Config::new();
-    config
-        .host_path(socket)
-        .port(port)
-        .user(&env::var("PGUSER")?)
-        .dbname(&env::var("PGDATABASE")?)
-        .options("-c search_path=pg_catalog")
-        .notice_callback(|_| {});
-    let mut client = config.connect(NoTls)?;
-    ensure!(
-        client
-            .query_one("SHOW server_encoding", &[])?
-            .get::<_, String>(0)
-            == "UTF8",
-        "UTF8 database required"
-    );
-    Ok(client)
 }
 
 #[derive(Default)]
@@ -266,7 +233,11 @@ fn run(args: Args) -> Result<()> {
         Box::new(BufReader::new(File::open(args.input)?))
     };
     let records = Records::new(reader, dialect);
-    let mut client = if args.dry_run { None } else { Some(connect()?) };
+    let mut client = if args.dry_run {
+        None
+    } else {
+        Some(args.connection.connect()?)
+    };
     let log = args
         .rejects
         .map(|p| {

@@ -51,6 +51,44 @@ fn offline() {
 }
 
 #[test]
+fn tcp_options_and_offline_mode() {
+    let tcp = ["--tcp", "--ca-file", "/missing/ca"];
+    let mut cmd = cli();
+    cmd.env_clear().args(tcp).arg("--dry-run");
+    let out = feed(
+        cmd.args(["--password-file", "/missing/password"]),
+        "1,a\n",
+        true,
+    );
+    assert_eq!(out.stdout, b"read=1 accepted=1 rejected=0 committed=0\n");
+    feed(
+        cli()
+            .env_clear()
+            .args(tcp)
+            .args(["--dry-run", "--password-env"]),
+        "1,b\n",
+        true,
+    );
+    for invalid in [
+        vec!["--tcp"],
+        vec!["--tcp", "--password-env"],
+        tcp.to_vec(),
+        vec!["--password-env"],
+        vec!["--ca-file", "ca"],
+        vec![
+            "--tcp",
+            "--ca-file",
+            "ca",
+            "--password-env",
+            "--password-file",
+            "file",
+        ],
+    ] {
+        feed(cli().arg("--dry-run").args(invalid), "", false);
+    }
+}
+
+#[test]
 #[ignore = "requires private cluster created by tests/postgres.sh"]
 fn live() {
     let socket = std::env::var("PGTEST_SOCKET").unwrap();
