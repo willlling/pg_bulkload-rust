@@ -17,6 +17,7 @@ use std::{
     version,
     about = "Stream UTF-8 CSV into PostgreSQL over a trusted local socket"
 )]
+#[command(group(clap::ArgGroup::new("limits").multiple(true)))]
 struct Args {
     #[arg(long)]
     schema: String,
@@ -44,13 +45,31 @@ struct Args {
     /// Validate CSV and width offline
     #[arg(long, conflicts_with = "rejects")]
     dry_run: bool,
+    /// Maximum immediate unique violations (keep existing/first). Data defaults to zero.
+    #[arg(
+        long,
+        requires = "rejects",
+        conflicts_with = "max_errors",
+        group = "limits"
+    )]
+    max_duplicate_errors: Option<u64>,
+    /// Maximum width and supported data errors. Duplicates default to zero.
+    #[arg(
+        long,
+        requires = "rejects",
+        conflicts_with = "max_errors",
+        group = "limits"
+    )]
+    max_data_errors: Option<u64>,
     /// Maximum tolerated rejects, including width errors
-    #[arg(long,requires="rejects",value_parser=clap::value_parser!(u64).range(1..))]
+    #[arg(long,group="limits",requires="rejects",value_parser=clap::value_parser!(u64).range(1..))]
     max_errors: Option<u64>,
     /// Create a private JSON Lines file
-    #[arg(long, requires = "max_errors")]
+    #[arg(long, requires = "limits")]
     rejects: Option<PathBuf>,
 }
+
+mod budget;
 
 fn ident(s: &str) -> Result<String> {
     ensure!(
@@ -123,6 +142,7 @@ struct Stats {
 struct Load {
     sql: String,
     limit: u64,
+    budgets: Option<budget::Budgets>,
     log: Option<File>,
     stats: Stats,
 }
@@ -143,11 +163,21 @@ fn reason(code: &str) -> Option<&'static str> {
 }
 
 impl Load {
-    fn reject(&mut self, row: &Row, message: &str) -> Result<()> {
+    fn reject(&mut self, row: &Row, code: Option<&str>, message: &str) -> Result<()> {
         self.stats.rejected += 1;
         let Some(log) = &mut self.log else {
             bail!("line {}: {message}", row.line)
         };
+        if let Some(budgets) = &mut self.budgets {
+            // Left-to-right traversal counts processed rows even with batch read-ahead.
+            return budgets.reject(
+                log,
+                self.stats.accepted + self.stats.rejected,
+                row.line,
+                code,
+                message,
+            );
+        }
         let record = serde_json::json!({"line":row.line,"reason":message,"raw":std::str::from_utf8(&row.raw)?});
         writeln!(log, "{record}")?;
         ensure!(
@@ -162,7 +192,7 @@ impl Load {
         if rows.is_empty() {
             return Ok(());
         }
-        if self.limit > 0 {
+        if self.log.is_some() {
             tx.batch_execute("SAVEPOINT batch")?;
         }
         let mut writer = tx.copy_in(&self.sql)?;
@@ -179,26 +209,41 @@ impl Load {
                     n == rows.len() as u64,
                     "COPY row count mismatch, possible trigger suppression"
                 );
-                if self.limit > 0 {
+                if self.log.is_some() {
                     tx.batch_execute("RELEASE SAVEPOINT batch")?;
                 }
                 self.stats.accepted += n;
                 Ok(())
             }
             Err(e) => {
+                if self.budgets.is_some()
+                    && e.code() == Some(&postgres::error::SqlState::FOREIGN_KEY_VIOLATION)
+                {
+                    bail!("COPY failed (SQLSTATE 23503), cannot safely isolate rows");
+                }
                 let code = e.code().map_or("unknown", |c| c.code());
                 let Some(description) = reason(code) else {
                     bail!("COPY failed (SQLSTATE {code})")
                 };
                 let message = format!("{code} {description}");
                 ensure!(
-                    self.limit > 0,
+                    self.log.is_some(),
                     "COPY batch starting at line {}: {message}",
                     rows[0].line
                 );
                 tx.batch_execute("ROLLBACK TO SAVEPOINT batch; RELEASE SAVEPOINT batch")?;
                 if rows.len() == 1 {
-                    return self.reject(&rows[0], &message);
+                    if self.budgets.is_some() && code == "23505" {
+                        ensure!(
+                            budget::immediate_unique(
+                                tx,
+                                &self.sql,
+                                e.as_db_error().context("missing diagnostic")?
+                            )?,
+                            "COPY failed (SQLSTATE 23505), unverified unique violation"
+                        );
+                    }
+                    return self.reject(&rows[0], Some(code), &message);
                 }
                 let (left, right) = rows.split_at(rows.len() / 2);
                 self.batch(tx, left)?;
@@ -230,7 +275,11 @@ impl Load {
                 }
                 batch.clear();
                 bytes = 0;
-                self.reject(&row, &format!("expected {width} fields, got {}", row.width))?;
+                self.reject(
+                    &row,
+                    None,
+                    &format!("expected {width} fields, got {}", row.width),
+                )?;
             } else if let Some(t) = tx.as_deref_mut() {
                 bytes += row.copy.len() + row.raw.len();
                 batch.push(row);
@@ -258,6 +307,19 @@ impl Load {
 }
 
 fn run(args: Args) -> Result<()> {
+    let split = args.max_duplicate_errors.is_some() || args.max_data_errors.is_some();
+    import(args).map_err(|error| {
+        if split && let Some(db) = error.downcast_ref::<postgres::Error>() {
+            let code = db.code().map_or("unknown", |c| c.code());
+            return anyhow::anyhow!(
+                "database operation failed (SQLSTATE {code}), verify outcome before retrying"
+            );
+        }
+        error
+    })
+}
+
+fn import(args: Args) -> Result<()> {
     let sql = statement(&args)?;
     let dialect = Dialect::new(args.delimiter, args.quote, args.escape, args.null)?;
     let reader: Box<dyn BufRead> = if args.input.as_os_str() == "-" {
@@ -280,6 +342,7 @@ fn run(args: Args) -> Result<()> {
     let mut load = Load {
         sql,
         limit: args.max_errors.unwrap_or(0),
+        budgets: budget::Budgets::new(args.max_duplicate_errors, args.max_data_errors),
         log,
         stats: Stats::default(),
     };
