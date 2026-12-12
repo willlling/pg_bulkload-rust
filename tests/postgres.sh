@@ -13,4 +13,4 @@ trap 'exit 1' INT TERM HUP
 initdb --no-locale -E UTF8 -U loader --auth-local=trust --auth-host=reject -D "$root/data" >/dev/null
 pg_ctl -D "$root/data" -l "$root/server.log" -o "-c listen_addresses='' -k $root -p 55432" -w start
 postgres --version
-PGTEST_SOCKET="$root" cargo test --locked --test cli -- --ignored
+PGTEST_SOCKET="$root" cargo test --locked --test cli --test transactions -- --ignored
