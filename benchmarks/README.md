@@ -9,10 +9,11 @@ python3 benchmarks/benchmark.py
 python3 benchmarks/benchmark.py --rows 1000000
 ```
 
-现有 push / PR 工作流在 Ubuntu 24.04 x86_64 和 macOS 15 arm64 执行
+独立的 Release checks 工作流仅在以 main 为目标的 PR 和推送到 main 时运行。
+在 Ubuntu 24.04 x86_64 和 macOS 15 arm64 执行
 `cargo build --release --locked` 并用产物离线读取 examples/data.csv，断言读取和接受
 4 行、拒绝和提交 0 行。仅 Linux 在 CI 跑默认规模的数据库基准（PostgreSQL 16）。
-环境、目标和数据见 Actions 步骤日志，速度和内存均无通过阈值。
+两个平台各编译一次 release，Linux 基准复用该产物。环境、目标和数据见 Actions 步骤日志，速度和内存均无通过阈值。
 
 脚本清除继承的数据库连接设置，在 /tmp 私有目录初始化独立 UTF8 集群，仅允许私有
 Unix 套接字 trust，关闭 TCP。保留默认持久性设置，抑制预期类型错误的服务端日志。

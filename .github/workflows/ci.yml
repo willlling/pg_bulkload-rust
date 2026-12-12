@@ -5,7 +5,6 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Select Rust and PostgreSQL tools
@@ -17,20 +16,3 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: bash tests/postgres.sh
-      - name: Linux x86_64 release and COPY benchmark
-        timeout-minutes: 10
-        run: |
-          test "$(uname -m)" = x86_64
-          bash benchmarks/release.sh
-          python3 benchmarks/benchmark.py
-
-  macos-release:
-    runs-on: macos-15
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - name: macOS arm64 release and offline example
-        run: |
-          test "$(uname -m)" = arm64
-          rustup toolchain install 1.94.0 --profile minimal
-          RUSTUP_TOOLCHAIN=1.94.0 bash benchmarks/release.sh

@@ -1,0 +1,35 @@
+name: Release checks
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+
+jobs:
+  release:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: macos-15
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build release and verify offline example
+        run: |
+          test "$(uname -m)" = '${{ matrix.arch }}'
+          rustup toolchain install 1.94.0 --profile minimal
+          RUSTUP_TOOLCHAIN=1.94.0 bash benchmarks/release.sh
+      - name: Compare COPY clients on PostgreSQL 16
+        if: runner.os == 'Linux'
+        run: |
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          postgres --version | grep -E 'PostgreSQL\) 16\.'
+          psql --version | grep -E 'PostgreSQL\) 16\.'
+          python3 benchmarks/benchmark.py
