@@ -106,7 +106,7 @@ bash tests/postgres.sh
 bash tests/tls.sh
 ```
 
-两个脚本均需非 root 用户和 PATH 中的 initdb、pg_ctl、postgres，TLS 脚本另需支持 SSL 的 PostgreSQL、psql、Python 3 和 OpenSSL（支持 -addext）。CI 覆盖 PostgreSQL 16 和 17。脚本在私有临时目录创建独立集群，退出时停库并清理。
+请以非 root 用户运行两个脚本，并在 PATH 中提供同一版本的 initdb、pg_ctl、postgres 和 psql。postgres.sh 调用 date-order.sh 时用 psql 设置角色并核对日期，tls.sh 用它建表并核对导入结果。Rust 客户端运行时无需 psql。TLS 脚本另需支持 SSL 的 PostgreSQL、Python 3 和 OpenSSL（支持 -addext）。CI 覆盖 PostgreSQL 16 和 17。脚本在私有临时目录创建独立集群，退出时停库并清理。
 
 - `postgres.sh` 禁用 TCP，仅在私有套接字上启用 trust，执行默认跳过的 live 测试，包括跨批回滚、隔离、超限、触发器吞行及模拟系统错误。
-- `tls.sh` 只监听回环地址，生成临时 CA、服务证书和一次性 SCRAM 用户，通过 pg_stat_ssl 记录导入会话的加密状态。验证字段精确值、两种密码来源、隔离和严格回滚，检查错误 CA、名称不匹配、错误密码与无 TLS 服务均失败且无写入，并扫描输出、拒绝文件和服务日志中的测试密码。
+- `tls.sh` 只监听回环地址，生成临时 CA、服务证书和一次性 SCRAM 用户，通过 pg_stat_ssl 记录导入会话的加密状态。验证字段精确值、两种密码来源、隔离和严格回滚，检查错误 CA、名称不匹配、错误密码与无 TLS 服务均失败且无写入。还会通过控制文件从 stdin 导入跨批数据，验证两类错误分别超限后的回滚、重试、默认日期顺序及拒绝日志脱敏，并扫描输出、拒绝文件和服务日志中的测试密码。

@@ -91,10 +91,111 @@ printf '6,test\n' >"$root/input"
 fail_load 'issuer' --ca-file "$root/other.pem" --password-file "$root/password" "$root/input"
 PGHOST=127.0.0.1 fail_load 'does not match' "${good[@]}" "$root/input"
 fail_load 28P01 --ca-file "$root/ca.pem" --password-file "$root/wrong" "$root/input"
+
+# One header spans two physical lines. Batch two starts with a multiline duplicate.
+sql -c "CREATE TABLE events (
+    id integer PRIMARY KEY, day date, note text,
+    encrypted boolean DEFAULT public.ssl_is_used()
+);
+GRANT INSERT(id,day,note) ON events TO importer;
+ALTER ROLE importer SET DateStyle = 'ISO, DMY';"
+cat >"$root/base.ctl" <<'CTL'
+WRITER=BUFFERED
+INPUT=stdin
+TABLE=public.events
+QUOTE=|
+ESCAPE=|
+NULL='NA'
+SKIP=2
+CTL
+cat >"$root/events.csv" <<'CSV'
+id,day,|note
+header|
+1,01/02/03,'NA'
+2,01/02/03,NA
+3,01/02/03,|row||3|
+CSV
+awk 'BEGIN {
+    print "4,01/02/03,|a\rb|"
+    for (i=5;i<=4096;i++) print i ",01/02/03,row" i
+}' >>"$root/events.csv"
+cat >>"$root/events.csv" <<'CSV'
+1,01/02/03,|private-duplicate
+continued|
+private-integer,01/02/03,invalid
+4097,01/02/03,row4097
+CSV
+# Check each invocation independently. Retain both streams for the leak checks.
+load_events() {
+    local rc=0
+    "$bin" --control "$root/events.ctl" --column id --column day --column note "$@" \
+        <"$root/events.csv" >"$root/events.out" 2>"$root/events.err" || rc=$?
+    cat "$root/events.out" "$root/events.err" >>"$root/output"
+    return "$rc"
+}
+{ cat "$root/base.ctl"; echo LIMIT=2; } >"$root/events.ctl"
+if load_events --tcp "${good[@]}" --max-data-errors 1 --rejects "$root/finite.jsonl"; then
+    echo 'finite LIMIT unexpectedly allowed rejects' >&2
+    exit 1
+else
+    [[ $? == 1 && ! -e "$root/finite.jsonl" && ! -s "$root/events.out" ]]
+    grep -q 'LIMIT=INFINITE' "$root/events.err"
+fi
+{ cat "$root/base.ctl"; echo LIMIT=INFINITE; } >"$root/events.ctl"
+load_events --dry-run
+[[ $(cat "$root/events.out") == 'read=4099 accepted=4099 rejected=0 committed=0' ]]
+for case_name in duplicate data retry; do
+    dup=1
+    bad=1
+    case "$case_name" in
+        duplicate) dup=0 ;;
+        data) bad=0 ;;
+    esac
+    log="$root/$case_name.jsonl"
+    if load_events --tcp "${good[@]}" --max-duplicate-errors "$dup" \
+        --max-data-errors "$bad" --rejects "$log"; then
+        [[ $case_name == retry ]]
+        [[ $(cat "$root/events.out") == 'read=4099 accepted=4097 rejected=2 committed=4097' ]]
+        [[ $(sql -c "SELECT count(*)=4097 AND bool_and(
+            encrypted IS TRUE AND id BETWEEN 1 AND 4097
+            AND day IS NOT DISTINCT FROM DATE '2001-02-03'
+            AND note IS NOT DISTINCT FROM
+                CASE id WHEN 1 THEN NULL WHEN 2 THEN 'NA'
+                        WHEN 3 THEN 'row|3' WHEN 4 THEN 'a'||chr(13)||'b'
+                        ELSE 'row'||id END) FROM events") == t ]]
+    else
+        [[ $? == 1 && $case_name != retry && ! -s "$root/events.out" ]]
+        grep -q "$case_name error limit exceeded" "$root/events.err"
+        grep -q 'committed=0' "$root/events.err"
+        [[ $(sql -c 'SELECT count(*) FROM events') == 0 ]]
+    fi
+    python3 - "$log" "$case_name" <<'PY'
+import json, os, stat, sys
+
+path, case = sys.argv[1:]
+expected = [
+    dict(record=4097, line=4099, category="duplicate", count=1, reason="23505 unique violation"),
+    dict(record=4098, line=4101, category="data", count=1, reason="22P02 invalid text representation"),
+]
+with open(path, encoding="utf-8") as stream:
+    if stat.S_IMODE(os.fstat(stream.fileno()).st_mode) != 0o600:
+        sys.exit("unsafe reject permissions")
+    if case == "duplicate":
+        expected.pop()
+    if [json.loads(line) for line in stream] != expected:
+        sys.exit("unexpected reject metadata")
+PY
+    echo "Verified control + TLS ($case_name), including row counts and reject metadata"
+done
+if grep -Fq -e private-duplicate -e private-integer "$root/output" "$root"/*.jsonl; then
+    echo 'rejected input leaked' >&2
+    exit 1
+fi
+
 pg_ctl -D "$data" -m fast -w stop
 start off
 fail_load 'TLS handshake' "${good[@]}" "$root/input"
-if grep -Fq -f "$root/password" -f "$root/wrong" "$root/output" "$root/rejects" "$root/server.log" "$root/setup.log"; then
+if grep -Fq -f "$root/password" -f "$root/wrong" "$root/output" "$root/rejects" "$root"/*.jsonl "$root/server.log" "$root/setup.log"; then
     echo 'credential leak' >&2
     exit 1
 fi
