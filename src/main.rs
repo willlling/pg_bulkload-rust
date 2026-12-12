@@ -41,7 +41,10 @@ struct Args {
     /// Skip one logical header after checking its field count
     #[arg(long)]
     header: bool,
-    /// Validate CSV and width offline
+    /// PostgreSQL date input order during COPY (server inherits the connection setting)
+    #[arg(long, value_enum, default_value = "ymd")]
+    date_order: DateOrder,
+    /// Validate CSV and width offline without server type conversion
     #[arg(long, conflicts_with = "rejects")]
     dry_run: bool,
     /// Maximum tolerated rejects, including width errors
@@ -50,6 +53,27 @@ struct Args {
     /// Create a private JSON Lines file
     #[arg(long, requires = "max_errors")]
     rejects: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum DateOrder {
+    Ymd,
+    Mdy,
+    Dmy,
+    Server,
+}
+
+impl DateOrder {
+    fn apply(self, tx: &mut Transaction) -> Result<()> {
+        // Specify only the order, preserving the server's output style.
+        let sql = match self {
+            Self::Ymd => "SET LOCAL DateStyle = 'YMD'",
+            Self::Mdy => "SET LOCAL DateStyle = 'MDY'",
+            Self::Dmy => "SET LOCAL DateStyle = 'DMY'",
+            Self::Server => return Ok(()),
+        };
+        tx.batch_execute(sql).context("setting COPY date order")
+    }
 }
 
 fn ident(s: &str) -> Result<String> {
@@ -121,6 +145,7 @@ struct Stats {
 }
 
 struct Load {
+    date_order: DateOrder,
     sql: String,
     limit: u64,
     log: Option<File>,
@@ -214,6 +239,10 @@ impl Load {
         width: usize,
         header: bool,
     ) -> Result<()> {
+        // Set once before any batch savepoint, so retries inherit the same order.
+        if let Some(t) = tx.as_deref_mut() {
+            self.date_order.apply(t)?;
+        }
         if header {
             ensure!(
                 records.next()?.context("missing header")?.width == width,
@@ -282,6 +311,7 @@ fn run(args: Args) -> Result<()> {
         limit: args.max_errors.unwrap_or(0),
         log,
         stats: Stats::default(),
+        date_order: args.date_order,
     };
     let mut tx = client.as_mut().map(Client::transaction).transpose()?;
     let result = load.stream(tx.as_mut(), records, args.column.len(), args.header);
