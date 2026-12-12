@@ -223,6 +223,37 @@ fn live() {
         fs::remove_file(&log).unwrap();
     }
     assert_eq!(count(&mut db), 5006);
+    db.batch_execute(r#"DROP TRIGGER stop ON "Test"."a""b""#)
+        .unwrap();
+    let full: String = (6000..10096).map(|i| format!("{i},old\n")).collect();
+    let data = format!("{full}bad,\"x\r\ny\"\r\n10096\n10097,\"\"\n10098,\n");
+    feed(&mut command(), &data, false);
+    assert_eq!(count(&mut db), 5006);
+    let out = feed(&mut tolerant("2"), &data, true);
+    assert_eq!(
+        out.stdout,
+        b"read=4100 accepted=4098 rejected=2 committed=4098\n"
+    );
+    let rejected: Vec<serde_json::Value> = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(rejected.len(), 2);
+    assert_eq!(rejected[0]["line"], 4097);
+    assert_eq!(rejected[0]["raw"], "bad,\"x\r\ny\"\r\n");
+    assert_eq!(rejected[1]["line"], 4099);
+    assert_eq!(rejected[1]["raw"], "10096\n");
+    let exact: bool = db
+        .query_one(
+            r#"SELECT count(*) = 4098 AND bool_and(note IS NOT DISTINCT FROM
+           CASE WHEN id < 10096 THEN 'old' WHEN id = 10097 THEN '' END)
+           FROM "Test"."a""b" WHERE id >= 6000"#,
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert!(exact);
 }
 
 #[path = "cli/control.rs"]
