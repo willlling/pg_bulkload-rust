@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+root=$(mktemp -d /tmp/pgbulk.XXXXXXXX)
+cleanup() {
+    if [[ -f "$root/data/postmaster.pid" ]]; then
+        pg_ctl -D "$root/data" -m immediate -w stop || return 1
+    fi
+    rm -rf "$root"
+}
+trap cleanup EXIT
+initdb --no-locale -E UTF8 -U loader --auth-local=trust --auth-host=reject -D "$root/data" >/dev/null
+pg_ctl -D "$root/data" -l "$root/server.log" -o "-c listen_addresses='' -k $root -p 55432" -w start
+postgres --version
+PGTEST_SOCKET="$root" cargo test --locked --test cli -- --ignored
