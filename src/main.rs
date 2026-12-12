@@ -228,7 +228,7 @@ impl Load {
                 if let Some(t) = tx.as_deref_mut() {
                     self.batch(t, &batch)?;
                 }
-                batch.clear();
+                records.recycle(batch.drain(..));
                 bytes = 0;
                 self.reject(&row, &format!("expected {width} fields, got {}", row.width))?;
             } else if let Some(t) = tx.as_deref_mut() {
@@ -236,11 +236,12 @@ impl Load {
                 batch.push(row);
                 if bytes >= MAX_BYTES || batch.len() >= 4096 {
                     self.batch(t, &batch)?;
-                    batch.clear();
+                    records.recycle(batch.drain(..));
                     bytes = 0;
                 }
             } else {
                 self.stats.accepted += 1;
+                records.recycle([row]);
             }
         }
         if let Some(t) = tx {

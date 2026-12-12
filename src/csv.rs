@@ -4,6 +4,8 @@ use std::iter::Peekable;
 
 pub const MAX_BYTES: usize = 4 * 1024 * 1024;
 
+const REUSE_BYTES: usize = 128;
+
 pub struct Dialect {
     delimiter: u8,
     quote: u8,
@@ -46,6 +48,8 @@ pub struct Row {
 }
 
 pub struct Records<R: BufRead> {
+    spare: Vec<Row>,
+    value: Vec<u8>,
     input: Peekable<Bytes<R>>,
     line: u64,
     dialect: Dialect,
@@ -54,6 +58,8 @@ pub struct Records<R: BufRead> {
 impl<R: BufRead> Records<R> {
     pub fn new(reader: R, dialect: Dialect) -> Self {
         Self {
+            spare: Vec::new(),
+            value: Vec::new(),
             input: reader.bytes().peekable(),
             line: 1,
             dialect,
@@ -83,12 +89,13 @@ impl<R: BufRead> Records<R> {
         if self.input.peek().is_none() {
             return Ok(None);
         }
-        let mut row = Row {
-            line: self.line,
-            ..Row::default()
-        };
+        let mut row = self.spare.pop().unwrap_or_default();
+        row.line = self.line;
+        row.raw.clear();
+        row.copy.clear();
+        row.width = 0;
         let (quote, escape) = (self.dialect.quote, self.dialect.escape);
-        let mut value = Vec::new();
+        let mut value = std::mem::take(&mut self.value);
         loop {
             value.clear();
             let mut byte = self.take(&mut row.raw)?;
@@ -145,7 +152,20 @@ impl<R: BufRead> Records<R> {
             "remove UTF-8 BOM"
         );
         row.copy.push(b'\n');
+        if value.capacity() <= REUSE_BYTES {
+            self.value = value;
+        }
         Ok(Some(row))
+    }
+
+    // Only recycle completed rows, after any savepoint retries and reject logging.
+    // At most one batch of buffers survives, even with occasional long fields.
+    pub fn recycle(&mut self, rows: impl IntoIterator<Item = Row>) {
+        self.spare.extend(
+            rows.into_iter().filter(|row| {
+                row.raw.capacity() <= REUSE_BYTES && row.copy.capacity() <= REUSE_BYTES
+            }),
+        );
     }
 }
 
@@ -176,6 +196,33 @@ mod tests {
             assert!(parse(s).is_err());
         }
         assert!(parse(&vec![b'a'; MAX_BYTES + 1]).is_err());
+    }
+    #[test]
+    fn reused_rows_reset_width_line_and_bytes() {
+        let mut input = b"1,\"a\"\"b\nc\",z\r\n,\"\"\n".to_vec();
+        input.extend(std::iter::repeat_n(b'x', MAX_BYTES - 1));
+        input.extend_from_slice(b"\n4,\xff");
+        let mut records = Records::new(
+            std::io::BufReader::with_capacity(3, input.as_slice()),
+            Dialect::new(',', '"', None, String::new()).unwrap(),
+        );
+        let first = records.next().unwrap().unwrap();
+        assert_eq!(first.copy, b"\"1\",\"a\"\"b\nc\",\"z\"\n");
+        records.recycle([first]);
+        let second = records.next().unwrap().unwrap();
+        assert_eq!((second.line, second.width), (3, 2));
+        assert_eq!(second.raw, b",\"\"\n");
+        assert_eq!(second.copy, b",\"\"\n");
+        records.recycle([second]);
+        let long = records.next().unwrap().unwrap();
+        assert_eq!((long.line, long.width, long.raw.len()), (4, 1, MAX_BYTES));
+        assert_eq!(long.copy.len(), MAX_BYTES + 2);
+        records.recycle([long]);
+        assert!(records.spare.is_empty());
+        assert_eq!(records.value.capacity(), 0);
+        let error = records.next().err().unwrap();
+        assert_eq!(error.to_string(), "CSV starting at line 5");
+        assert!(error.is::<std::str::Utf8Error>());
     }
     #[test]
     fn custom_format() {
