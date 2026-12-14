@@ -11,6 +11,8 @@ root = Path(sys.argv[1])
 env = dict(PATH=os.environ["PATH"], PGHOST=str(root), PGPORT="55432",
            PGUSER="loader", PGDATABASE="postgres")
 binary = Path(os.getenv("CARGO_TARGET_DIR", "target")) / "debug/pg-bulkload-rust"
+if len(sys.argv) > 2:
+    binary = Path(sys.argv[2])
 psql = ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1"]
 
 
@@ -108,16 +110,16 @@ load(["--upsert", "Key"], ",x\n", "committed=0", "u")
 load(["--upsert", "Key"], "a,x\na,y\n", 1, "u")
 assert sql("SELECT * FROM staged.u") == "a|y"
 
-sql("ALTER ROLE loader SET lock_timeout = '200ms'")
+sql("GRANT UPDATE, TRUNCATE ON staged.items TO staged_writer;"
+    "ALTER ROLE staged_writer SET lock_timeout = '200ms'")
 with subprocess.Popen(psql, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                       text=True) as holder:
     holder.stdin.write("BEGIN; LOCK staged.items IN ACCESS EXCLUSIVE MODE; SELECT 1;\n")
     holder.stdin.flush()
     assert holder.stdout.readline().strip() == "1"
     for mode in [replace, update]:
-        load(mode, "2,x\n", "55P03")
+        load(mode, "2,x\n", "55P03", PGUSER="staged_writer")
     holder.communicate("ROLLBACK;\n")
-sql("ALTER ROLE loader RESET lock_timeout")
 assert sql(state) == initial
 
 data = "1,first\n" + "".join(f"{i},v{i}\n" for i in range(2, 4098)) + "1,last\n"
@@ -179,3 +181,5 @@ def lose_commit():
 
 
 lose_commit()
+print("staged.py verified append, restricted truncate, cross-batch upsert, rollback and lost COMMIT on PostgreSQL",
+      sql("SHOW server_version"))

@@ -8,6 +8,18 @@ use tempfile::tempdir;
 
 #[test]
 #[ignore = "requires private cluster created by tests/postgres.sh"]
+fn staged_writes() {
+    let status = Command::new("python3")
+        .arg("tests/staged.py")
+        .arg(std::env::var_os("PGTEST_SOCKET").unwrap())
+        .arg(env!("CARGO_BIN_EXE_pg-bulkload-rust"))
+        .status()
+        .unwrap();
+    assert!(status.success(), "staged.py failed with {status}");
+}
+
+#[test]
+#[ignore = "requires private cluster created by tests/postgres.sh"]
 fn transaction_outcomes() {
     let socket = std::env::var("PGTEST_SOCKET").unwrap();
     let mut db = Config::new()

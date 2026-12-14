@@ -14,7 +14,6 @@ use std::{
 };
 
 mod control;
-mod staged;
 
 #[derive(Parser)]
 #[command(
@@ -124,6 +123,7 @@ struct Stats {
 }
 
 mod date_order;
+mod staged;
 
 struct Load {
     staged: Option<staged::Target>,
@@ -278,6 +278,8 @@ impl Load {
                       AS limits(name, cap_ms) USING (name)",
             )?;
         }
+        let mut batch = Vec::new();
+        let mut bytes = 0;
         let plan = if let Some(target) = &self.staged {
             Some(target.prepare(
                 tx.as_deref_mut().context("write requires transaction")?,
@@ -286,8 +288,6 @@ impl Load {
         } else {
             None
         };
-        let mut batch = Vec::new();
-        let mut bytes = 0;
         while let Some(row) = records.next()? {
             self.stats.read += 1;
             if row.width != width {
