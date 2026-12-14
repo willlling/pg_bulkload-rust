@@ -57,6 +57,36 @@ fn offline() {
 }
 
 #[test]
+fn client_identity_requires_tcp_pair_and_scram_even_offline() {
+    let cert = ["--cert-file", "/missing/cert"];
+    let key = ["--key-file", "/missing/key"];
+    let tcp = ["--tcp", "--ca-file", "/missing/ca"];
+    let offline = || {
+        let mut cmd = cli();
+        cmd.env_clear().arg("--dry-run");
+        cmd
+    };
+    feed(offline().args(cert).args(key), "", false);
+    feed(offline().args(tcp).args(cert).args(key), "", false);
+    for one in [cert, key] {
+        feed(
+            offline().args(tcp).arg("--password-env").args(one),
+            "",
+            false,
+        );
+    }
+    feed(
+        offline()
+            .args(tcp)
+            .arg("--password-env")
+            .args(cert)
+            .args(key),
+        "1,a\n",
+        true,
+    );
+}
+
+#[test]
 fn tcp_options_and_offline_mode() {
     let tcp = ["--tcp", "--ca-file", "/missing/ca"];
     let mut cmd = cli();
