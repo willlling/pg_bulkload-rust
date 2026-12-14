@@ -15,15 +15,19 @@ fn state(error: &postgres::Error) -> &str {
     error.code().map_or("unknown", |c| c.code())
 }
 
-fn commit_error(error: postgres::Error) -> anyhow::Error {
-    let code = state(&error);
+pub(crate) fn rejected(error: &postgres::Error) -> bool {
+    let code = state(error);
     // A FATAL disconnect isn't a negative acknowledgement of COMMIT.
-    if matches!(
+    matches!(
         error.as_db_error().and_then(|e| e.parsed_severity()),
         Some(Severity::Error)
     ) && !code.starts_with("08")
         && code != "40003"
-    {
+}
+
+fn commit_error(error: postgres::Error) -> anyhow::Error {
+    let code = state(&error);
+    if rejected(&error) {
         anyhow!("COMMIT rejected (SQLSTATE {code}), rolled back, committed=0")
     } else {
         anyhow!("COMMIT outcome unknown (SQLSTATE {code}), verify target before retrying")

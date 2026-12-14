@@ -594,6 +594,7 @@ dependencies = [
  "rustix",
  "rustls",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio-postgres-rustls",
 ]
