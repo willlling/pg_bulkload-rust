@@ -26,3 +26,4 @@ jobs:
       - run: shellcheck tests/*.sh
       - run: bash tests/postgres.sh
       - run: bash tests/tls.sh
+      - run: python3 tests/prefix.py
