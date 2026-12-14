@@ -127,6 +127,15 @@ def suite():
     for extra in [["--resume=id"], ["--resume=id", *flags], policy, [*policy, "--rejects", log]]:
         res = subprocess.run([*base, source, *extra], env=env, capture_output=True)
         assert res.returncode == 2 and not log.exists(), res
+    # A TLS pool request without TCP must never fall back to the local socket.
+    for args in [[source, "--pool-scram"], [source, "--pool-scram", "--tcp", "--password-env"]]:
+        res = subprocess.run([*base, *args, *policy, *flags], env=env, capture_output=True)
+        assert res.returncode == 2 and not log.exists(), res
+    for path in ["-", root]:
+        res = subprocess.run([*base, path, *policy, *flags], input=source.read_bytes(),
+                             env=env, capture_output=True)
+        assert res.returncode and not log.exists(), res
+    check([])
     # Make replacement, update and plain append viable in combined builds.
     sql("ALTER TABLE items ADD PRIMARY KEY(i)")
     source.write_text("-1,changed\n5,ordinary\n")
