@@ -58,34 +58,74 @@ impl Budgets {
     }
 }
 
-// Reject synthetic 23505s, conflicts in a trigger's other table and deferred
-// rechecks. Only inspect diagnostics, never log server-provided names or text.
-pub fn immediate_unique(tx: &mut Transaction, sql: &str, error: &DbError) -> Result<bool> {
-    let (Some(schema), Some(table), Some(index)) =
-        (error.schema(), error.table(), error.constraint())
-    else {
-        return Ok(false);
-    };
-    if error.routine() != Some("_bt_check_unique")
-        || !sql.starts_with(&format!(
-            "COPY {}.{} (",
-            crate::ident(schema)?,
-            crate::ident(table)?
-        ))
-    {
-        return Ok(false);
+// A trigger can insert into another leaf (or even the same leaf). Its real
+// B-tree error is indistinguishable from COPY's own using structured fields.
+// Check before splitting too, so a retry cannot hide a statement-level error.
+pub fn verify(tx: &mut Transaction, target: &(String, String), error: &DbError) -> Result<()> {
+    let code = error.code().code();
+    let duplicate = code == "23505";
+    if duplicate {
+        ensure!(
+            error.routine() == Some("_bt_check_unique") && error.constraint().is_some(),
+            "COPY failed (SQLSTATE 23505), unverified unique violation"
+        );
     }
-    Ok(tx
+    // Routing failures also use 23514, but do not name a CHECK constraint.
+    if matches!(code, "23502" | "23514") {
+        ensure!(
+            error.routine() == Some("ExecConstraints")
+                && (code != "23514" || error.constraint().is_some()),
+            "COPY failed (SQLSTATE {code}), unverified constraint violation"
+        );
+    }
+
+    let verified: bool = tx
         .query_one(
-            "SELECT EXISTS (
-            SELECT FROM pg_catalog.pg_index i
-            JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
-            JOIN pg_catalog.pg_class idx ON idx.oid = i.indexrelid
+            "WITH RECURSIVE tree(oid, kind) AS (
+            SELECT t.oid, t.relkind
+            FROM pg_catalog.pg_class t
             JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
-            WHERE n.nspname = $1 AND t.relname = $2 AND idx.relname = $3
-              AND i.indisunique AND i.indimmediate
-        )",
-            &[&schema, &table, &index],
+            WHERE n.nspname = $1 AND t.relname = $2 AND t.relkind IN ('r','p')
+          UNION ALL
+            SELECT child.oid, child.relkind
+            FROM tree parent
+            JOIN pg_catalog.pg_inherits h ON h.inhparent = parent.oid
+            JOIN pg_catalog.pg_class child ON child.oid = h.inhrelid
+            WHERE parent.kind = 'p' AND child.relispartition AND NOT h.inhdetachpending
+        )
+        SELECT EXISTS (SELECT FROM tree)
+          AND NOT EXISTS (
+            SELECT FROM tree JOIN pg_catalog.pg_trigger g ON g.tgrelid = tree.oid
+            WHERE NOT g.tgisinternal AND g.tgenabled <> 'D' AND (g.tgtype & 4) <> 0
+          )
+          AND (NOT $3 OR EXISTS (
+            SELECT FROM tree
+            JOIN pg_catalog.pg_class leaf ON leaf.oid = tree.oid
+            JOIN pg_catalog.pg_namespace n ON n.oid = leaf.relnamespace
+            WHERE tree.kind = 'r' AND n.nspname = $4 AND leaf.relname = $5
+              AND (NOT $6 OR EXISTS (
+                SELECT FROM pg_catalog.pg_index i
+                JOIN pg_catalog.pg_class idx ON idx.oid = i.indexrelid
+                WHERE i.indrelid = leaf.oid AND idx.relname = $7
+                  AND idx.relnamespace = leaf.relnamespace AND idx.relkind = 'i'
+                  AND i.indisunique AND i.indimmediate AND i.indisvalid
+                  AND i.indisready AND i.indislive
+              ))
+          ))",
+            &[
+                &target.0,
+                &target.1,
+                &code.starts_with("23"),
+                &error.schema(),
+                &error.table(),
+                &duplicate,
+                &error.constraint(),
+            ],
         )?
-        .get(0))
+        .get(0);
+    ensure!(
+        verified,
+        "COPY failed (SQLSTATE {code}), unverified row error"
+    );
+    Ok(())
 }

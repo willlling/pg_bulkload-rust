@@ -90,8 +90,8 @@ printf '%s\n' 'bad,编号错误' '8,新增' |
     --max-data-errors 1 --rejects data.jsonl
 ```
 
-- `--max-duplicate-errors N` 只计 COPY 时目标普通表的立即唯一冲突 23505。保留已有行和输入中先成功的行，后续冲突行跳过，不删除、不更新。按 PostgreSQL 16/17 的 B-tree 错误诊断及系统目录核验，每个定位到单行的重复键需额外查询。缺少诊断、触发器直接抛出 23505、其他表或分区子表冲突、可延迟唯一约束报错均终止。
-- `--max-data-errors M` 计列数错误、上述五种类型或范围错误、23502、23514。结构损坏和外键 23503 始终终止，避免二分重试时父行尚未插入导致误拒。系统、连接、事务、取消和提交阶段的错误均不能抵扣额度。
+- `--max-duplicate-errors N` 只计 COPY 时目标普通表或[声明式分区树](docs/partition-conflicts.md)的立即唯一冲突 23505。保留已有行和输入中先成功的行，后续冲突行跳过，不删除、不更新。按 PostgreSQL 16/17 的 B-tree 诊断及系统目录核验。目标树存在未禁用的用户 INSERT 触发器时，需要分类的 COPY 错误一律终止。
+- `--max-data-errors M` 计列数错误、上述五种类型或范围错误、23502、具名 CHECK 违反 23514（无匹配分区或写错叶分区均终止）。结构损坏和外键 23503 始终终止，避免二分重试时父行尚未插入导致误拒。系统、连接、事务、取消和提交阶段的错误均不能抵扣额度。
 - 两类分别允许恰好 N 或 M 条。任一类多一条，记录该条后整次回滚，包括已完成的 COPY 批次。成功时 stdout 仍显示总计。新模式的 0600 JSON Lines 按输入顺序记录 `record`（从 1 开始的数据记录序号，不含表头）、`line`（物理起始行）、`category`（duplicate 或 data）、`count`（本类累计数）和 `reason`（客户端生成）。不写 raw 或数据库错误原文。回滚后文件仍保留。
 
 [上游 pg_bulkload 文档](https://ossc-db.github.io/pg_bulkload/pg_bulkload.html)将 `PARSE_ERRORS` 与 `DUPLICATE_ERRORS` 默认设为 0，支持 -1 或 INFINITE。按文档，达到正阈值时前者停止读取并提交已载入数据，后者回滚整次导入。上游解析错误还涵盖编码转换、FILTER 等情形。`ON_DUPLICATE_KEEP` 默认 NEW，可删除旧行、保留输入中较晚的行，OLD 保留已有行。本工具只通过 COPY 追加，保留策略接近 OLD，不支持 NEW、无限额度或超限后部分提交。

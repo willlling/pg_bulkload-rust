@@ -119,6 +119,7 @@ mod date_order;
 struct Load {
     date_order: date_order::DateOrder,
     sql: String,
+    target: (String, String),
     limit: u64,
     budgets: Option<budget::Budgets>,
     log: Option<File>,
@@ -221,17 +222,14 @@ impl Load {
                         reset.code().map_or("unknown", |c| c.code())
                     );
                 }
+                if self.budgets.is_some() {
+                    budget::verify(
+                        tx,
+                        &self.target,
+                        e.as_db_error().context("missing diagnostic")?,
+                    )?;
+                }
                 if rows.len() == 1 {
-                    if self.budgets.is_some() && code == "23505" {
-                        ensure!(
-                            budget::immediate_unique(
-                                tx,
-                                &self.sql,
-                                e.as_db_error().context("missing diagnostic")?
-                            )?,
-                            "COPY failed (SQLSTATE 23505), unverified unique violation"
-                        );
-                    }
                     return self.reject(&rows[0], Some(code), &message);
                 }
                 let (left, right) = rows.split_at(rows.len() / 2);
@@ -369,6 +367,7 @@ fn import(args: Args) -> Result<()> {
     let records = records.window(source.skip, source.limit);
     let mut load = Load {
         sql,
+        target: (source.schema, source.table),
         limit: args.max_errors.unwrap_or(0),
         budgets: budget::Budgets::new(args.max_duplicate_errors, args.max_data_errors),
         log,

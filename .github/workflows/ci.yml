@@ -24,5 +24,6 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: shellcheck tests/*.sh
-      - run: bash tests/postgres.sh
+      - name: Test COPY, partition conflicts and rollback on PostgreSQL ${{ matrix.pg }}
+        run: bash tests/postgres.sh
       - run: bash tests/tls.sh
