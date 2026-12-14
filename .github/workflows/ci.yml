@@ -25,12 +25,16 @@ jobs:
           # Extract signed-repository packages without installing or starting a system service.
           cd "$(mktemp -d "$RUNNER_TEMP/pgbouncer.XXXXXXXX")"
           sudo apt-get update
-          apt-get download pgbouncer libevent-2.1-7t64 libc-ares2
+          apt-get download pgbouncer
+          # Library package names vary across Ubuntu and PGDG builds.
+          dpkg-deb -f pgbouncer_*.deb Depends | tr ',' '\n' |
+            awk '$1 ~ /^lib(event|c-?ares)/ {print $1}' | xargs -r apt-get download
           for package in *.deb; do dpkg-deb -x "$package" .; done
           mkdir bin
           printf '#!/bin/sh\nexec env LD_LIBRARY_PATH="%s" "%s" "$@"\n' \
             "$PWD/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)" "$PWD/usr/sbin/pgbouncer" > bin/pgbouncer
           chmod 700 bin/pgbouncer
+          bin/pgbouncer --version
           echo "$PWD/bin" >> "$GITHUB_PATH"
           echo 'TEST_POOL=1' >> "$GITHUB_ENV"
       - run: cargo fmt --all -- --check
