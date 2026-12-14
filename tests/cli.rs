@@ -264,3 +264,6 @@ fn live() {
 
 #[path = "cli/control.rs"]
 mod control;
+
+#[path = "cli/parallel.rs"]
+mod parallel;
