@@ -52,7 +52,7 @@ pub fn finish(tx: Option<Transaction<'_>>, result: Result<()>, s: Stats) -> Resu
 
     let committed = if let Some(tx) = tx {
         tx.commit().map_err(commit_error)?;
-        s.accepted
+        s.affected.unwrap_or(s.accepted)
     } else {
         0
     };

@@ -14,6 +14,7 @@ use std::{
 };
 
 mod control;
+mod staged;
 
 #[derive(Parser)]
 #[command(
@@ -21,6 +22,7 @@ mod control;
     about = "Stream UTF-8 CSV into PostgreSQL over a trusted socket or verified TLS"
 )]
 #[command(group(clap::ArgGroup::new("limits").multiple(true)))]
+#[command(mut_args = staged::conflicts)]
 struct Args {
     #[command(flatten)]
     connection: connection::Connection,
@@ -34,6 +36,12 @@ struct Args {
     /// CSV file, defaults to stdin
     #[arg(default_value = "-")]
     input: PathBuf,
+    /// Replace one ordinary table after staging a nonempty input
+    #[arg(long, conflicts_with = "upsert")]
+    truncate: bool,
+    /// Update supplied non-key columns by named primary or unique constraint
+    #[arg(long, value_name = "CONSTRAINT")]
+    upsert: Option<String>,
     #[arg(long, default_value = ",")]
     delimiter: char,
     #[arg(long, default_value = "\"")]
@@ -112,11 +120,13 @@ struct Stats {
     read: u64,
     rejected: u64,
     accepted: u64,
+    affected: Option<u64>,
 }
 
 mod date_order;
 
 struct Load {
+    staged: Option<staged::Target>,
     date_order: date_order::DateOrder,
     sql: String,
     limit: u64,
@@ -268,6 +278,14 @@ impl Load {
                       AS limits(name, cap_ms) USING (name)",
             )?;
         }
+        let plan = if let Some(target) = &self.staged {
+            Some(target.prepare(
+                tx.as_deref_mut().context("write requires transaction")?,
+                &mut self.sql,
+            )?)
+        } else {
+            None
+        };
         let mut batch = Vec::new();
         let mut bytes = 0;
         while let Some(row) = records.next()? {
@@ -298,6 +316,9 @@ impl Load {
         }
         if let Some(t) = tx {
             self.batch(t, &batch)?;
+            if let Some(plan) = plan {
+                plan.apply(t, &mut self.stats)?;
+            }
         }
         ensure!(
             self.stats.accepted + self.stats.rejected == self.stats.read,
@@ -324,6 +345,7 @@ fn run(args: Args) -> Result<()> {
 }
 
 fn import(args: Args) -> Result<()> {
+    let staged = staged::Target::new(&args)?;
     let source = if let Some(path) = &args.control {
         control::parse(path, args.rejects.is_some())?
     } else {
@@ -368,6 +390,7 @@ fn import(args: Args) -> Result<()> {
         .transpose()?;
     let records = records.window(source.skip, source.limit);
     let mut load = Load {
+        staged,
         sql,
         limit: args.max_errors.unwrap_or(0),
         budgets: budget::Budgets::new(args.max_duplicate_errors, args.max_data_errors),
