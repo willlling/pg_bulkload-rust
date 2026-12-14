@@ -140,6 +140,49 @@ assert not load("1,secret\n1,secret\n", "23505", "late_part")
 assert not rows("late_leaf")
 missing = sql("SELECT i FROM generate_series(5000,5100) i WHERE satisfies_hash_partition('hashed'::regclass,2,0,i) LIMIT 1")
 assert not load(f"{missing},secret\n", "23503")
+# BEFORE ROW PL/pgSQL always adds a nested context frame on error.
+# Exercise both successful trigger calls and errors on the same relation.
+sql("""
+CREATE TABLE plain(id int PRIMARY KEY, note text NOT NULL CHECK(note <> 'bad'));
+INSERT INTO plain VALUES(0,'old');
+CREATE FUNCTION plain_hook() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    CASE NEW.note
+        WHEN 'same' THEN INSERT INTO public.plain VALUES(0,'secret');
+        WHEN 'other' THEN INSERT INTO a.leaf VALUES(0,'secret');
+        WHEN 'check' THEN INSERT INTO public.plain VALUES(5,'bad');
+        WHEN 'cast' THEN PERFORM 'secret'::int;
+        WHEN 'fake' THEN RAISE EXCEPTION 'secret' USING ERRCODE='23505',
+            SCHEMA='public', TABLE='plain', CONSTRAINT='plain_pkey';
+        ELSE NULL;
+    END CASE;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER hook BEFORE INSERT ON plain FOR EACH ROW EXECUTE FUNCTION plain_hook();
+""")
+assert load("0,secret\nsecret,x\n1,bad\n2,\n3,good\n",
+            "read=5 accepted=1 rejected=4 committed=1", "plain") == [
+    (1, 1, "duplicate", 1, unique),
+    (2, 2, "data", 1, "22P02 invalid text representation"),
+    (3, 3, "data", 2, "23514 check violation"),
+    (4, 4, "data", 3, "23502 not null violation"),
+]
+for note, state in [("same", "23505"), ("other", "23505"), ("fake", "23505"),
+                    ("cast", "22P02"), ("check", "23514")]:
+    assert not load(f"6,good\n7,{note}\n", state, "plain")
+assert not load('0,"secret\nx"\n', "23505", "plain")
+# AFTER errors can have just a single PL/pgSQL frame outside COPY.
+sql("""
+DROP TRIGGER hook ON plain;
+CREATE TRIGGER hook AFTER INSERT ON plain FOR EACH ROW EXECUTE FUNCTION plain_hook();
+""")
+assert not load("6,cast\n", "22P02", "plain")
+assert not load("0,secret\n", "23505", "plain")
+assert rows("plain") == "0|old\n3|good"
+sql("ALTER TABLE plain DISABLE TRIGGER hook")
+assert load('0,"secret\nx"\n', "read=1 accepted=0 rejected=1 committed=0", "plain") == [
+    (1, 1, "duplicate", 1, unique)]
+
 sql("""
 CREATE ROLE blind LOGIN;
 GRANT INSERT ON root TO blind;

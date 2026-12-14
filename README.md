@@ -90,7 +90,7 @@ printf '%s\n' 'bad,编号错误' '8,新增' |
     --max-data-errors 1 --rejects data.jsonl
 ```
 
-- `--max-duplicate-errors N` 只计 COPY 时目标普通表或[声明式分区树](docs/partition-conflicts.md)的立即唯一冲突 23505。保留已有行和输入中先成功的行，后续冲突行跳过，不删除、不更新。按 PostgreSQL 16/17 的 B-tree 诊断及系统目录核验。目标树存在未禁用的用户 INSERT 触发器时，需要分类的 COPY 错误一律终止。
+- `--max-duplicate-errors N` 只计 COPY 时目标普通表或[声明式分区树](docs/partition-conflicts.md)的立即唯一冲突 23505。保留已有行和输入中先成功的行，后续冲突行跳过，不删除、不更新。按 PostgreSQL 16/17 的 B-tree 诊断及系统目录核验。分区树存在未禁用的用户 INSERT 触发器时，需要分类的 COPY 错误一律终止。普通表可在限定的 PL/pgSQL 行级 BEFORE 触发器下隔离直接 COPY 错误，详见[触发器边界](docs/partition-conflicts.md#普通表与触发器)。
 - `--max-data-errors M` 计列数错误、上述五种类型或范围错误、23502、具名 CHECK 违反 23514（无匹配分区或写错叶分区均终止）。结构损坏和外键 23503 始终终止，避免二分重试时父行尚未插入导致误拒。系统、连接、事务、取消和提交阶段的错误均不能抵扣额度。
 - 两类分别允许恰好 N 或 M 条。任一类多一条，记录该条后整次回滚，包括已完成的 COPY 批次。成功时 stdout 仍显示总计。新模式的 0600 JSON Lines 按输入顺序记录 `record`（从 1 开始的数据记录序号，不含表头）、`line`（物理起始行）、`category`（duplicate 或 data）、`count`（本类累计数）和 `reason`（客户端生成）。不写 raw 或数据库错误原文。回滚后文件仍保留。
 

@@ -222,11 +222,13 @@ impl Load {
                         reset.code().map_or("unknown", |c| c.code())
                     );
                 }
-                if self.budgets.is_some() {
-                    budget::verify(
+                if let Some(budgets) = &mut self.budgets {
+                    budgets.verify(
                         tx,
                         &self.target,
                         e.as_db_error().context("missing diagnostic")?,
+                        self.stats.accepted > 0,
+                        rows.len() == 1,
                     )?;
                 }
                 if rows.len() == 1 {
