@@ -388,8 +388,13 @@ fn import(args: Args) -> Result<()> {
     outcome::finish(tx, result, load.stats)
 }
 
+mod modes;
+
 fn main() -> Result<()> {
-    run(Args::parse()).map_err(outcome::diagnostic)
+    use clap::{CommandFactory, FromArgMatches};
+    let mut matches = modes::conflicts(Args::command()).get_matches();
+    let args = Args::from_arg_matches_mut(&mut matches).unwrap_or_else(|err| err.exit());
+    run(args).map_err(outcome::diagnostic)
 }
 
 #[cfg(test)]
