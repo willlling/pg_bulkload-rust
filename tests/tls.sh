@@ -60,6 +60,11 @@ load() {
     "$bin" "$@" >>"$root/output" 2>>"$root/errors"
 }
 good=(--ca-file "$root/ca.pem" --password-file "$root/password")
+sql -c 'CREATE TABLE mapped_tls (id integer, note text, encrypted boolean DEFAULT public.ssl_is_used());
+    GRANT INSERT ON mapped_tls TO importer'
+printf 'note,id\n"你好, TLS",42\n' |
+    load --tcp "${good[@]}" --schema public --table mapped_tls --map-header
+[[ $(sql -c "SELECT id=42 AND note='你好, TLS' AND encrypted FROM mapped_tls") == t ]]
 load "${args[@]}" "${good[@]}" --header examples/data.csv
 grep -q 'read=4 accepted=4 rejected=0 committed=4' "$root/output"
 [[ $(sql -c "SELECT count(*)=4 AND bool_and(encrypted IS TRUE) AND

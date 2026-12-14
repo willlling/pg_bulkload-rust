@@ -14,6 +14,7 @@ use std::{
 };
 
 mod control;
+mod mapping;
 
 #[derive(Parser)]
 #[command(
@@ -29,8 +30,11 @@ struct Args {
     #[arg(long, required_unless_present = "control", requires = "schema")]
     table: Option<String>,
     /// Target columns in input order. Repeat for each field.
-    #[arg(long, required = true)]
+    #[arg(long, required_unless_present = "map_header")]
     column: Vec<String>,
+    /// Map the first CSV record to exact target column names (offline checks exclude target metadata)
+    #[arg(long, conflicts_with_all = ["column", "header", "control", "max_errors"])]
+    map_header: bool,
     /// CSV file, defaults to stdin
     #[arg(default_value = "-")]
     input: PathBuf,
@@ -91,6 +95,11 @@ fn ident(s: &str) -> Result<String> {
 }
 
 fn statement(columns: &[String], schema: &str, table: &str) -> Result<String> {
+    // Paths without header resolution must never default to positional COPY.
+    ensure!(
+        !columns.is_empty(),
+        "explicit columns required for this mode"
+    );
     ensure!(
         columns.iter().collect::<HashSet<_>>().len() == columns.len(),
         "duplicate column"
@@ -247,6 +256,7 @@ impl Load {
         mut records: Records<impl BufRead>,
         width: usize,
         header: bool,
+        mapping: Option<&mapping::Mapping>,
     ) -> Result<()> {
         // Set once before any batch savepoint, so retries inherit the same order.
         if let Some(t) = tx.as_deref_mut() {
@@ -267,6 +277,9 @@ impl Load {
                  JOIN (VALUES ('lock_timeout', 5000), ('client_connection_check_interval', 1000))
                       AS limits(name, cap_ms) USING (name)",
             )?;
+        }
+        if let (Some(t), Some(mapping)) = (tx.as_deref_mut(), mapping) {
+            mapping.validate(t)?;
         }
         let mut batch = Vec::new();
         let mut bytes = 0;
@@ -338,7 +351,6 @@ fn import(args: Args) -> Result<()> {
             limit: u64::MAX,
         }
     };
-    let sql = statement(&args.column, &source.schema, &source.table)?;
     if let Some(path) = &args.rejects {
         ensure!(
             matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound),
@@ -350,7 +362,23 @@ fn import(args: Args) -> Result<()> {
         None => Box::new(io::stdin().lock()),
         Some(file) => Box::new(BufReader::new(file)),
     };
-    let records = Records::new(reader, dialect);
+    let mut records = Records::new(reader, dialect);
+    let columns = if args.map_header {
+        records.header_names()?
+    } else {
+        args.column
+    };
+    let sql = statement(&columns, &source.schema, &source.table)?;
+    let mapping = args.map_header.then(|| mapping::Mapping {
+        schema: source.schema.clone(),
+        table: source.table.clone(),
+        columns: &columns,
+    });
+    if args.map_header && args.dry_run {
+        eprintln!(
+            "offline: checking CSV, header syntax and width only; target columns and constraints unchecked"
+        );
+    }
     let mut client = if args.dry_run {
         None
     } else {
@@ -376,7 +404,13 @@ fn import(args: Args) -> Result<()> {
         date_order: args.date_order,
     };
     let mut tx = client.as_mut().map(Client::transaction).transpose()?;
-    let result = load.stream(tx.as_mut(), records, args.column.len(), args.header);
+    let result = load.stream(
+        tx.as_mut(),
+        records,
+        columns.len(),
+        args.header,
+        mapping.as_ref(),
+    );
     outcome::finish(tx, result, load.stats)
 }
 
