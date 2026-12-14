@@ -352,6 +352,7 @@ fn import(args: Args) -> Result<()> {
     };
     let records = Records::new(reader, dialect);
     let mut client = if args.dry_run {
+        args.connection.validate_credentials()?;
         None
     } else {
         Some(args.connection.connect()?)

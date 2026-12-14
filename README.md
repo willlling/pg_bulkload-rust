@@ -12,7 +12,7 @@ bin=target/debug/pg-bulkload-rust
 "$bin" --dry-run --schema public --table notes --column id --column note --header examples/data.csv
 ```
 
-默认写入使用受信任的本地 Unix 套接字和无需密码的认证（推荐 peer）。PGHOST 必须是可信的绝对目录，PGUSER、PGDATABASE 必填，PGPORT 默认 5432。数据库必须为 UTF8。使用有必要权限的普通角色，客户端将 search_path 固定为 pg_catalog。不接受连接串或明文密码参数，不读取 PGPASSWORD 或 .pgpass。以下示例假设测试库 demo 和对应角色已存在，按本机环境替换目录和用户名。
+默认写入使用受信任的本地 Unix 套接字和无需密码的认证（推荐 peer）。PGHOST 必须是可信的绝对目录，PGUSER、PGDATABASE 必填，PGPORT 默认 5432。数据库必须为 UTF8。使用有必要权限的普通角色，客户端将 search_path 固定为 pg_catalog。不接受连接串或明文密码参数，忽略 PGPASSWORD，不自动查找 .pgpass。以下示例假设测试库 demo 和对应角色已存在，按本机环境替换目录和用户名。
 
 ```sh
 export PGHOST=/var/run/postgresql PGDATABASE=demo PGUSER="$(id -un)"
@@ -39,7 +39,7 @@ PGHOST=db.example.org PGPORT=5432 PGDATABASE=demo PGUSER=importer \
 
 - TCP 强制 TLS。rustls 仅信任 `--ca-file` 指定的 PEM 根证书，校验证书链、有效期和主机名。无明文回退，不使用系统根库、客户端证书或吊销列表。请保护 CA 文件及其父目录。PGSSLMODE 不改变行为。
 - 服务端应配置 `hostssl`、`scram-sha-256` 和 SCRAM 密码验证器。驱动强制通道绑定（SCRAM-SHA-256-PLUS），拒绝 trust、明文口令、MD5 和无通道绑定的认证。需要驱动支持的证书签名算法（如 RSA SHA-256），不适用于中途终止 TLS 且不支持相同通道绑定的代理。
-- 两个密码来源必须且只能选一个。优先用私有目录中的普通文件（0600 或 0400，拒绝末级符号链接和组或其他用户权限），最多 4096 字节，允许一个末尾 LF 或 CRLF。也可将示例的 `--password-file /secure/importer.pass` 换为 `--password-env`，由密钥管理工具预先注入 `PGBULK_PASSWORD`。环境变量可能被同权限进程读取。密码为非空 UTF-8 单行，保留空格，禁止 NUL。不要把密码写在命令里或启用 shell 跟踪。
+- TCP 必须且只能选择一种密码来源。可显式设置 [PGPASSFILE](docs/pgpass.md) 按连接匹配，或使用以下两种单密码方式之一。优先用私有目录中的普通文件（0600 或 0400，拒绝末级符号链接和组或其他用户权限），最多 4096 字节，允许一个末尾 LF 或 CRLF。也可将示例的 `--password-file /secure/importer.pass` 换为 `--password-env`，由密钥管理工具预先注入 `PGBULK_PASSWORD`。环境变量可能被同权限进程读取。密码为非空 UTF-8 单行，保留空格，禁止 NUL。不要把密码写在命令里或启用 shell 跟踪。
 - TCP 从解析主机到认证完成总计限时 10 秒，包含所有地址尝试。文件读取、认证后的查询、COPY 和提交不受此期限约束。连接失败时先检查主机与端口、TLS、CA 与证书名称，28P01 表示凭据无效。不会输出服务端认证错误详情。
 - `--dry-run` 仍检查选项组合，但不读取连接环境、证书或密码文件，不解析主机或连接数据库。
 

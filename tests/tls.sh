@@ -2,6 +2,7 @@
 set +x
 set -euo pipefail
 umask 077
+unset PGPASSFILE PGPASSWORD PGBULK_PASSWORD
 cargo build --locked
 bin=${CARGO_TARGET_DIR:-target}/debug/pg-bulkload-rust
 root=$(mktemp -d /tmp/pgbulk-tls.XXXXXXXX)
@@ -31,8 +32,9 @@ PGPORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); 
 export PGPORT
 initdb --no-locale -E UTF8 -U admin --auth-local=trust --auth-host=reject -D "$data" >/dev/null
 # Permit SCRAM even without TLS so a client downgrade would be observable.
-printf '%s\n' 'local all admin trust' 'host postgres importer 127.0.0.1/32 scram-sha-256' \
-    'host postgres importer ::1/128 scram-sha-256' >"$data/pg_hba.conf"
+printf '%s\n' 'local all admin trust' 'host postgres importer,second:role 127.0.0.1/32 scram-sha-256' \
+    'host postgres importer,second:role ::1/128 scram-sha-256' \
+    'hostssl postgres unbound 127.0.0.1/32 trust' 'hostssl postgres unbound ::1/128 trust' >"$data/pg_hba.conf"
 printf '%s\n' "listen_addresses='127.0.0.1,::1'" "port=$PGPORT" "unix_socket_directories='$root'" \
     "ssl_cert_file='$root/server.pem'" "ssl_key_file='$root/server.key'" \
     "password_encryption='scram-sha-256'" "log_min_error_statement=panic" >>"$data/postgresql.conf"
@@ -40,7 +42,7 @@ start() {
     pg_ctl -D "$data" -l "$root/server.log" -o "-c ssl=$1" -w start
 }
 sql() {
-    env -i PATH="$PATH" psql -XAtq -v ON_ERROR_STOP=1 -h "$root" -p "$PGPORT" -U admin -d postgres "$@"
+    env -i PATH="$PATH" PGPASSFILE="$root/unused" psql -XAtq -v ON_ERROR_STOP=1 -h "$root" -p "$PGPORT" -U admin -d postgres "$@"
 }
 start on
 postgres --version
@@ -86,6 +88,8 @@ fail_load() {
     cat "$root/errors" >>"$root/output"
     [[ $(sql -c 'SELECT count(*) FROM notes') == 0 ]]
 }
+# shellcheck disable=SC1091
+source tests/pgpass.bash
 fail_load 22P02 "${good[@]}" "$root/batch"
 printf '6,test\n' >"$root/input"
 fail_load 'issuer' --ca-file "$root/other.pem" --password-file "$root/password" "$root/input"

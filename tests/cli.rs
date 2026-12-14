@@ -75,6 +75,17 @@ fn tcp_options_and_offline_mode() {
         "1,b\n",
         true,
     );
+    for (path, success) in [("/missing/pgpass", true), ("", false)] {
+        feed(
+            cli()
+                .env_clear()
+                .env("PGPASSFILE", path)
+                .args(tcp)
+                .arg("--dry-run"),
+            "1,b\n",
+            success,
+        );
+    }
     for invalid in [
         vec!["--tcp"],
         vec!["--tcp", "--password-env"],
@@ -90,7 +101,7 @@ fn tcp_options_and_offline_mode() {
             "file",
         ],
     ] {
-        feed(cli().arg("--dry-run").args(invalid), "", false);
+        feed(cli().env_clear().arg("--dry-run").args(invalid), "", false);
     }
 }
 

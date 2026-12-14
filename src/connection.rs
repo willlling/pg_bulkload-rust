@@ -21,7 +21,8 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 #[derive(clap::Args)]
 pub struct Connection {
     /// Use verified TLS and SCRAM over TCP to PGHOST (10 second connection deadline)
-    #[arg(long, requires = "ca_file", requires = "credential")]
+    /// with PGPASSFILE, --password-file or --password-env
+    #[arg(long, requires = "ca_file")]
     tcp: bool,
     /// Trusted PEM root certificates for TCP
     #[arg(long, requires = "tcp")]
@@ -34,17 +35,22 @@ pub struct Connection {
     password_env: bool,
 }
 
-fn private_password(path: &Path) -> Result<String> {
+fn private_file(path: &Path, label: &str) -> Result<std::fs::File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
-        .context("cannot open password file")?;
+        .with_context(|| format!("cannot open {label} file"))?;
     let meta = file.metadata()?;
     ensure!(
         meta.is_file() && meta.mode() & 0o077 == 0,
-        "password file must be a private regular file (chmod 600)"
+        "{label} file must be a private regular file (chmod 600)"
     );
+    Ok(file)
+}
+
+fn private_password(path: &Path) -> Result<String> {
+    let file = private_file(path, "password")?;
     let mut value = String::new();
     file.take(4097)
         .read_to_string(&mut value)
@@ -120,14 +126,39 @@ fn connection_error(error: postgres::Error) -> anyhow::Error {
     }
 }
 
+mod pgpass;
+
 impl Connection {
-    fn connect_tcp(&self, mut config: Config) -> Result<Client> {
+    pub fn validate_credentials(&self) -> Result<Option<PathBuf>> {
+        if !self.tcp {
+            return Ok(None);
+        }
+        let path = env::var_os("PGPASSFILE");
+        ensure!(
+            path.is_some() != (self.password_env || self.password_file.is_some()),
+            "TCP requires exactly one of PGPASSFILE, --password-env or --password-file"
+        );
+        ensure!(
+            path.as_ref().is_none_or(|p| !p.is_empty()),
+            "empty PGPASSFILE"
+        );
+        Ok(path.map(PathBuf::from))
+    }
+
+    fn connect_tcp(
+        &self,
+        mut config: Config,
+        port: &str,
+        passfile: Option<&Path>,
+    ) -> Result<Client> {
         let host = env::var("PGHOST").context("set PGHOST to a DNS name or IP address")?;
         ServerName::try_from(host.as_str()).context("invalid TCP host")?;
         let tls = tls(self.ca_file.as_deref().context("missing CA file")?)?;
         let password = if self.password_env {
             env::var("PGBULK_PASSWORD")
                 .map_err(|_| anyhow!("missing or invalid PGBULK_PASSWORD"))?
+        } else if let Some(path) = passfile {
+            pgpass::password(path, &host, port, &config)?
         } else {
             private_password(
                 self.password_file
@@ -157,15 +188,12 @@ impl Connection {
     }
 
     pub fn connect(&self) -> Result<Client> {
-        let port = env::var_os("PGPORT")
-            .map(|p| {
-                p.into_string()
-                    .map_err(|_| anyhow!("invalid port"))?
-                    .parse::<u16>()
-                    .context("invalid port")
-            })
-            .transpose()?
-            .unwrap_or(5432);
+        let passfile = self.validate_credentials()?;
+        let port_text = env::var_os("PGPORT")
+            .unwrap_or_else(|| "5432".into())
+            .into_string()
+            .map_err(|_| anyhow!("invalid port"))?;
+        let port = port_text.parse::<u16>().context("invalid port")?;
         ensure!(port > 0, "invalid port");
         let mut config = Config::new();
         config
@@ -176,7 +204,7 @@ impl Connection {
             .options("-c search_path=pg_catalog")
             .notice_callback(|_| {});
         let mut client = if self.tcp {
-            self.connect_tcp(config)?
+            self.connect_tcp(config, &port_text, passfile.as_deref())?
         } else {
             let socket = PathBuf::from(
                 env::var_os("PGHOST").context("set PGHOST to a trusted socket directory")?,
