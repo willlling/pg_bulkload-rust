@@ -49,7 +49,7 @@ PGHOST=db.example.org PGPORT=5432 PGDATABASE=demo PGUSER=importer \
 
 此时仍按 verify-full 验证代理证书并核验 SCRAM 服务端签名，但认证不再绑定到当前 TLS 通道，失去对凭据中继的额外防护。客户端无法验证代理到数据库的链路，管理员应单独配置后端 TLS（`server_tls_sslmode=verify-full` 和可信 CA）。连接后先设置会话 search_path 为 pg_catalog。事务池和语句池未验证，不在支持范围内。
 
-首个认证消息必须只列出 SCRAM-SHA-256。含 PLUS 的列表、认证前通知、trust、明文密码和 MD5 均拒绝，不自动重试其他模式。已支持 PLUS 的直连服务请保留原来的 `--tcp`。在 PATH 中提供 PgBouncer 后运行 `TEST_POOL=1 bash tests/tls.sh` 可复验临时双端 TLS 会话池。
+首个认证消息必须只列出 SCRAM-SHA-256。含 PLUS 的列表、认证前通知、trust、明文密码和 MD5 均拒绝，不自动重试其他模式。已支持 PLUS 的直连服务请保留原来的 `--tcp`。Linux CI 在 PostgreSQL 16 和 17 上均运行双端 TLS 会话池回归。在 PATH 中提供 PgBouncer 后运行 `TEST_POOL=1 bash tests/tls.sh` 可在本地复验。
 
 ## CSV 约定
 

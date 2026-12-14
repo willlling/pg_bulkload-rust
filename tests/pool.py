@@ -6,6 +6,9 @@ import subprocess
 import sys
 import time
 
+if not __debug__:
+    sys.exit("PgBouncer tests require Python assertions")
+
 root = Path(sys.argv[1])
 binary = sys.argv[2]
 backend = os.environ["PGPORT"]
@@ -96,10 +99,14 @@ server_tls_ca_file = {root}/ca.pem
             pool.terminate()
             pool.wait(timeout=10)
     assert password not in log.read_text() and wrong not in log.read_text()
-    print("Verified session pooling with", method)
 
 
+pg = subprocess.check_output(["postgres", "--version"], env=env, text=True).strip()
+pool_version = subprocess.check_output(["pgbouncer", "--version"], env=env, text=True).splitlines()[0]
 sql("ALTER TABLE notes ADD COLUMN path text DEFAULT current_setting('search_path')")
 for method in ("scram-sha-256", "trust", "plain", "md5"):
     exercise(method)
 sql("ALTER TABLE notes DROP COLUMN path")
+print(f"PASS {pg} / {pool_version} session pool: TLS on both legs, SCRAM, "
+      "file and env imports, rollback, redaction; rejected unbound default, "
+      "wrong CA/hostname/password and trust/plain/MD5 without writes")

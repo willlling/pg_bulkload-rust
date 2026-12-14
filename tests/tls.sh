@@ -89,6 +89,10 @@ fail_load() {
 fail_load 22P02 "${good[@]}" "$root/batch"
 printf '6,test\n' >"$root/input"
 fail_load 'TCP connection failed' --pool-scram "${good[@]}" "$root/input"
+if [[ ${GITHUB_ACTIONS:-} == true && ${TEST_POOL:-0} != 1 ]]; then
+    echo 'GitHub Actions requires the PgBouncer session pool regression' >&2
+    exit 1
+fi
 if [[ ${TEST_POOL:-0} == 1 ]]; then
     python3 tests/pool.py "$root" "$bin"
 fi
