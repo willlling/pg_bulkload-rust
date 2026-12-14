@@ -84,6 +84,17 @@ struct Args {
 }
 
 mod budget;
+mod modes;
+
+impl Args {
+    // Register mode conflicts before clap parses, leaving validation of the
+    // resulting arguments independent of how the command was assembled.
+    fn parse() -> Self {
+        use clap::{CommandFactory, FromArgMatches};
+        let mut matches = modes::conflicts(Self::command()).get_matches();
+        Self::from_arg_matches_mut(&mut matches).unwrap_or_else(|err| err.exit())
+    }
+}
 
 fn ident(s: &str) -> Result<String> {
     ensure!(
@@ -388,13 +399,8 @@ fn import(args: Args) -> Result<()> {
     outcome::finish(tx, result, load.stats)
 }
 
-mod modes;
-
 fn main() -> Result<()> {
-    use clap::{CommandFactory, FromArgMatches};
-    let mut matches = modes::conflicts(Args::command()).get_matches();
-    let args = Args::from_arg_matches_mut(&mut matches).unwrap_or_else(|err| err.exit());
-    run(args).map_err(outcome::diagnostic)
+    run(Args::parse()).map_err(outcome::diagnostic)
 }
 
 #[cfg(test)]
