@@ -42,6 +42,28 @@ def progress(table, n, done=False):
     return sql(f"SELECT job FROM bulkload.jobs WHERE target='{table}'::regclass")
 
 
+def missing_batch_size(table, job):
+    # A conflicting mode must never make --resume silently replay the file.
+    columns = ["--column", "id", "--column", "note"]
+    base = ["--schema", "public", "--table", table, *columns, "--header"]
+    control = root / "resume.ctl"
+    control.write_text(f"TYPE = CSV\nWRITER = BUFFERED\nINPUT = {source.name}\n"
+                       f"OUTPUT = public.{table}\nSKIP = 1\n")
+    log = root / "resume.jsonl"
+    for flags in [
+        [*columns, "--control", control],
+        [*base, source, "--dry-run"],
+        [*base, source, "--rejects", log, "--max-errors", "1"],
+        [*base, "-", "--rejects", log, "--max-data-errors", "1"],
+        [*base, "-"],
+    ]:
+        for resume in [["--resume", job], [f"--resume={job}"]]:
+            for args in [resume + flags, flags + resume]:
+                out = subprocess.run([binary, *args], env=env, input=source.read_bytes(),
+                                     capture_output=True, timeout=15)
+                assert out.returncode == 2 and not out.stdout and not log.exists(), out
+
+
 def receive(sock, size):
     data = bytearray()
     while len(data) < size:
@@ -135,6 +157,9 @@ for fault in ["disconnect", "lost", "edit"]:
     job = interrupt(table, fault)
     n = 4 if fault == "lost" else 2
     assert job == progress(table, n)
+    if fault == "lost":
+        missing_batch_size(table, job)
+        assert job == progress(table, n)
     source.write_bytes(original.replace(b'a', b'z'))
     run(command(table, job))
     source.write_bytes(original)

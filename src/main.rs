@@ -3,7 +3,7 @@ mod connection;
 mod csv;
 mod outcome;
 use anyhow::{Context, Result, bail, ensure};
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use csv::{Dialect, MAX_BYTES, Records, Row};
 use postgres::{Client, Transaction};
 use std::{
@@ -396,7 +396,18 @@ fn import(args: Args) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    run(Args::parse()).map_err(outcome::diagnostic)
+    let args = Args::parse();
+    // clap can waive a required argument when another flag conflicts with it.
+    // Never let a resume request fall through to a whole-file import.
+    if args.resume.is_some() && args.commit_rows.is_none() {
+        Args::command()
+            .error(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "--resume requires --commit-rows",
+            )
+            .exit();
+    }
+    run(args).map_err(outcome::diagnostic)
 }
 
 #[cfg(test)]
