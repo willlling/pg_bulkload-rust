@@ -18,6 +18,8 @@ use std::{
 };
 use tokio_postgres_rustls::MakeRustlsConnect;
 
+mod timezone;
+
 #[derive(clap::Args)]
 pub struct Connection {
     /// Use verified TLS and SCRAM over TCP to PGHOST (10 second connection deadline)
@@ -32,6 +34,10 @@ pub struct Connection {
     /// Read the password from PGBULK_PASSWORD
     #[arg(long, group = "credential", requires = "tcp")]
     password_env: bool,
+    /// Import session zone (UTC or Area/Location). Defaults to server setting.
+    /// Dry runs check syntax only.
+    #[arg(long, value_parser = timezone::Parser)]
+    timezone: Option<String>,
 }
 
 fn private_password(path: &Path) -> Result<String> {
@@ -194,6 +200,9 @@ impl Connection {
                 == "UTF8",
             "UTF8 database required"
         );
+        if let Some(zone) = &self.timezone {
+            timezone::apply(&mut client, zone)?;
+        }
         Ok(client)
     }
 }

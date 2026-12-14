@@ -15,3 +15,4 @@ pg_ctl -D "$root/data" -l "$root/server.log" -o "-c listen_addresses='' -k $root
 bash tests/date-order.sh "$root"
 postgres --version
 PGTEST_SOCKET="$root" cargo test --locked --test cli --test transactions -- --ignored
+python3 tests/timezone.py "$root"

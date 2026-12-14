@@ -192,6 +192,17 @@ if grep -Fq -e private-duplicate -e private-integer "$root/output" "$root"/*.jso
     exit 1
 fi
 
+sql -c "CREATE TABLE moments (instant timestamptz, wall timestamp,
+    zone text DEFAULT current_setting('TimeZone'), encrypted boolean DEFAULT public.ssl_is_used());
+    GRANT INSERT ON moments TO importer;
+    ALTER ROLE importer SET TimeZone='Asia/Tokyo'"
+printf 'WRITER=BUFFERED\nINPUT=stdin\nTABLE=public.moments\n' >"$root/zone.ctl"
+load --tcp "${good[@]}" --control "$root/zone.ctl" --column instant --column wall \
+    --timezone America/New_York <<<"2024-07-01 23:30:00.123456,2024-07-01 23:30:00.123456"
+[[ $(sql -c "SELECT encrypted AND zone='America/New_York'
+    AND extract(epoch FROM instant)=extract(epoch FROM timestamptz '2024-07-02 03:30:00.123456+00')
+    AND wall=timestamp '2024-07-01 23:30:00.123456' FROM moments") == t ]]
+
 pg_ctl -D "$data" -m fast -w stop
 start off
 fail_load 'TLS handshake' "${good[@]}" "$root/input"
