@@ -88,6 +88,10 @@ fail_load() {
 }
 fail_load 22P02 "${good[@]}" "$root/batch"
 printf '6,test\n' >"$root/input"
+fail_load 'TCP connection failed' --pool-scram "${good[@]}" "$root/input"
+if [[ ${TEST_POOL:-0} == 1 ]]; then
+    python3 tests/pool.py "$root" "$bin"
+fi
 fail_load 'issuer' --ca-file "$root/other.pem" --password-file "$root/password" "$root/input"
 PGHOST=127.0.0.1 fail_load 'does not match' "${good[@]}" "$root/input"
 fail_load 28P01 --ca-file "$root/ca.pem" --password-file "$root/wrong" "$root/input"
@@ -194,6 +198,7 @@ fi
 
 pg_ctl -D "$data" -m fast -w stop
 start off
+fail_load 'TLS handshake' --pool-scram "${good[@]}" "$root/input"
 fail_load 'TLS handshake' "${good[@]}" "$root/input"
 if grep -Fq -f "$root/password" -f "$root/wrong" "$root/output" "$root/rejects" "$root"/*.jsonl "$root/server.log" "$root/setup.log"; then
     echo 'credential leak' >&2

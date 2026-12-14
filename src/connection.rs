@@ -23,6 +23,9 @@ pub struct Connection {
     /// Use verified TLS and SCRAM over TCP to PGHOST (10 second connection deadline)
     #[arg(long, requires = "ca_file", requires = "credential")]
     tcp: bool,
+    /// Require plain SCRAM-SHA-256 over verified TLS to a trusted session pool (no channel binding)
+    #[arg(long, requires = "tcp", conflicts_with = "dry_run")]
+    pool_scram: bool,
     /// Trusted PEM root certificates for TCP
     #[arg(long, requires = "tcp")]
     ca_file: Option<PathBuf>,
@@ -74,6 +77,8 @@ fn tls(path: &Path) -> Result<MakeRustlsConnect> {
             .with_no_client_auth();
     Ok(MakeRustlsConnect::new(config))
 }
+
+mod pool;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -142,14 +147,21 @@ impl Connection {
         config
             .host(&host)
             .ssl_mode(SslMode::Require)
-            .channel_binding(ChannelBinding::Require)
             .password(password);
 
         // The driver's socket timeout does not cover DNS, TLS or authentication.
         // Only this CLI's main thread can start a transaction after receiving the client.
         let (send, recv) = mpsc::channel();
+        let pool = self.pool_scram;
         std::thread::spawn(move || {
-            let _ = send.send(config.connect(tls));
+            let result = if pool {
+                config
+                    .channel_binding(ChannelBinding::Disable)
+                    .connect(pool::Pool(tls))
+            } else {
+                config.channel_binding(ChannelBinding::Require).connect(tls)
+            };
+            let _ = send.send(result);
         });
         recv.recv_timeout(TIMEOUT)
             .context("TCP connection failed or timed out (10s)")?
@@ -173,8 +185,10 @@ impl Connection {
             .connect_timeout(TIMEOUT)
             .user(&env::var("PGUSER").context("set PGUSER")?)
             .dbname(&env::var("PGDATABASE").context("set PGDATABASE")?)
-            .options("-c search_path=pg_catalog")
             .notice_callback(|_| {});
+        if !self.pool_scram {
+            config.options("-c search_path=pg_catalog");
+        }
         let mut client = if self.tcp {
             self.connect_tcp(config)?
         } else {
@@ -187,6 +201,10 @@ impl Connection {
             );
             config.host_path(socket).connect(NoTls)?
         };
+        // PgBouncer can reject startup options. Pin the session before any queries.
+        if self.pool_scram {
+            client.batch_execute("SET search_path = pg_catalog")?;
+        }
         ensure!(
             client
                 .query_one("SHOW server_encoding", &[])?

@@ -29,7 +29,7 @@ printf '%s\n' '5;NULL' 'bad;无效编号' '6;"NULL"' |
 
 ## TCP、证书与密码
 
-显式传入 `--tcp`，将 PGHOST 设为一个与服务证书 SAN 匹配的 DNS 名称或 IP 地址（IP 必须有对应的 IP SAN）。以下示例假设已由管理员配置好服务器、可信 CA 文件、私有密码文件和目标表。普通登录角色只需连接数据库、使用 schema 和插入指定列的权限。默认值使用序列等对象时可能还需相应权限。
+默认直连模式显式传入 `--tcp`，将 PGHOST 设为一个与服务证书 SAN 匹配的 DNS 名称或 IP 地址（IP 必须有对应的 IP SAN）。以下示例假设已由管理员配置好服务器、可信 CA 文件、私有密码文件和目标表。普通登录角色只需连接数据库、使用 schema 和插入指定列的权限。默认值使用序列等对象时可能还需相应权限。
 
 ```sh
 PGHOST=db.example.org PGPORT=5432 PGDATABASE=demo PGUSER=importer \
@@ -42,6 +42,14 @@ PGHOST=db.example.org PGPORT=5432 PGDATABASE=demo PGUSER=importer \
 - 两个密码来源必须且只能选一个。优先用私有目录中的普通文件（0600 或 0400，拒绝末级符号链接和组或其他用户权限），最多 4096 字节，允许一个末尾 LF 或 CRLF。也可将示例的 `--password-file /secure/importer.pass` 换为 `--password-env`，由密钥管理工具预先注入 `PGBULK_PASSWORD`。环境变量可能被同权限进程读取。密码为非空 UTF-8 单行，保留空格，禁止 NUL。不要把密码写在命令里或启用 shell 跟踪。
 - TCP 从解析主机到认证完成总计限时 10 秒，包含所有地址尝试。文件读取、认证后的查询、COPY 和提交不受此期限约束。连接失败时先检查主机与端口、TLS、CA 与证书名称，28P01 表示凭据无效。不会输出服务端认证错误详情。
 - `--dry-run` 仍检查选项组合，但不读取连接环境、证书或密码文件，不解析主机或连接数据库。
+
+### 受信任的会话连接池
+
+仅当受信任的代理终止 TLS 且只提供标准 SCRAM-SHA-256 时，在上述 TCP 命令中加上 `--pool-scram`，并将 PGHOST、PGPORT 和 CA 指向代理。例如使用 PgBouncer 的 `pool_mode=session` 和 `auth_type=scram-sha-256`。该选项不能与 `--dry-run` 同用。
+
+此时仍按 verify-full 验证代理证书并核验 SCRAM 服务端签名，但认证不再绑定到当前 TLS 通道，失去对凭据中继的额外防护。客户端无法验证代理到数据库的链路，管理员应单独配置后端 TLS（`server_tls_sslmode=verify-full` 和可信 CA）。连接后先设置会话 search_path 为 pg_catalog。事务池和语句池未验证，不在支持范围内。
+
+首个认证消息必须只列出 SCRAM-SHA-256。含 PLUS 的列表、认证前通知、trust、明文密码和 MD5 均拒绝，不自动重试其他模式。已支持 PLUS 的直连服务请保留原来的 `--tcp`。在 PATH 中提供 PgBouncer 后运行 `TEST_POOL=1 bash tests/tls.sh` 可复验临时双端 TLS 会话池。
 
 ## CSV 约定
 
