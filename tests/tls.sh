@@ -97,6 +97,14 @@ fail_load() {
 source tests/pgpass.bash
 fail_load 22P02 "${good[@]}" "$root/batch"
 printf '6,test\n' >"$root/input"
+fail_load 'TCP connection failed' --pool-scram "${good[@]}" "$root/input"
+if [[ ${GITHUB_ACTIONS:-} == true && ${TEST_POOL:-0} != 1 ]]; then
+    echo 'GitHub Actions requires the PgBouncer session pool regression' >&2
+    exit 1
+fi
+if [[ ${TEST_POOL:-0} == 1 ]]; then
+    python3 tests/pool.py "$root" "$bin"
+fi
 fail_load 'issuer' --ca-file "$root/other.pem" --password-file "$root/password" "$root/input"
 PGHOST=127.0.0.1 fail_load 'does not match' "${good[@]}" "$root/input"
 fail_load 28P01 --ca-file "$root/ca.pem" --password-file "$root/wrong" "$root/input"
@@ -217,6 +225,7 @@ load --tcp "${good[@]}" --control "$root/zone.ctl" --column instant --column wal
 
 pg_ctl -D "$data" -m fast -w stop
 start off
+fail_load 'TLS handshake' --pool-scram "${good[@]}" "$root/input"
 fail_load 'TLS handshake' "${good[@]}" "$root/input"
 awk 'length >= 48 || /BEGIN .*PRIVATE KEY/' "$root"/*.key >"$root/patterns"
 if grep -Fq -f "$root/patterns" -f "$root/password" -f "$root/wrong" \

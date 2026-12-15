@@ -44,6 +44,33 @@ fn feed(cmd: &mut Command, data: &str, success: bool) -> Output {
 }
 
 #[test]
+fn pool_scram_requires_online_tcp() {
+    for flags in [
+        vec!["--pool-scram"],
+        vec!["--pool-scram", "--tcp", "--password-env"],
+        vec![
+            "--pool-scram",
+            "--tcp",
+            "--password-env",
+            "--ca-file",
+            "ca",
+            "--dry-run",
+        ],
+        vec![
+            "--pool-scram",
+            "--pool-scram",
+            "--tcp",
+            "--password-env",
+            "--ca-file",
+            "ca",
+        ],
+    ] {
+        let out = cli().env_clear().args(flags).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+    }
+}
+
+#[test]
 fn offline() {
     let out = feed(cli().arg("--dry-run"), "1,你好\n2,\"a\nb\"\n", true);
     assert_eq!(out.stdout, b"read=2 accepted=2 rejected=0 committed=0\n");
