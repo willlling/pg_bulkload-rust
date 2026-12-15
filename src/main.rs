@@ -1,8 +1,9 @@
+mod checkpoint;
 mod connection;
 mod csv;
 mod outcome;
 use anyhow::{Context, Result, bail, ensure};
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use csv::{Dialect, MAX_BYTES, Records, Row};
 use postgres::{Client, Transaction};
 use std::{
@@ -78,6 +79,12 @@ struct Args {
     /// Restricted CSV control file. Requires explicit WRITER=BUFFERED for COPY.
     #[arg(long, conflicts_with_all = ["schema", "table", "input", "delimiter", "quote", "escape", "null", "header"])]
     control: Option<PathBuf>,
+    /// Commit this many data records per transaction (see docs/checkpoints.md)
+    #[arg(long, conflicts_with_all=["control","dry_run","rejects"],value_parser=clap::value_parser!(i64).range(1..))]
+    commit_rows: Option<i64>,
+    /// Continue this existing checkpoint UUID. Repeat all original options.
+    #[arg(long, requires = "commit_rows")]
+    resume: Option<String>,
 }
 
 mod budget;
@@ -138,6 +145,18 @@ fn reason(code: &str) -> Option<&'static str> {
         "23514" => "check violation",
         _ => return None,
     })
+}
+
+fn configure_timeouts(tx: &mut Transaction) -> Result<()> {
+    // pg_settings reports both values in ms. Zero disables the timer.
+    // A disconnected client may go unnoticed even with periodic checks.
+    tx.batch_execute(
+        "SELECT set_config(name, least(nullif(setting::int, 0), cap_ms)::text, true)
+                 FROM pg_catalog.pg_settings
+                 JOIN (VALUES ('lock_timeout', 5000), ('client_connection_check_interval', 1000))
+                      AS limits(name, cap_ms) USING (name)",
+    )?;
+    Ok(())
 }
 
 impl Load {
@@ -259,14 +278,7 @@ impl Load {
             );
         }
         if let Some(tx) = tx.as_mut() {
-            // pg_settings reports both values in ms. Zero disables the timer.
-            // A disconnected client may go unnoticed even with periodic checks.
-            tx.batch_execute(
-                "SELECT set_config(name, least(nullif(setting::int, 0), cap_ms)::text, true)
-                 FROM pg_catalog.pg_settings
-                 JOIN (VALUES ('lock_timeout', 5000), ('client_connection_check_interval', 1000))
-                      AS limits(name, cap_ms) USING (name)",
-            )?;
+            configure_timeouts(tx)?;
         }
         let mut batch = Vec::new();
         let mut bytes = 0;
@@ -311,6 +323,9 @@ impl Load {
 }
 
 fn run(args: Args) -> Result<()> {
+    if let Some(size) = args.commit_rows {
+        return checkpoint::run(args, size);
+    }
     let split = args.max_duplicate_errors.is_some() || args.max_data_errors.is_some();
     import(args).map_err(|error| {
         if split && let Some(db) = error.downcast_ref::<postgres::Error>() {
@@ -382,7 +397,18 @@ fn import(args: Args) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    run(Args::parse()).map_err(outcome::diagnostic)
+    let args = Args::parse();
+    // clap can waive a required argument when another flag conflicts with it.
+    // Never let a resume request fall through to a whole-file import.
+    if args.resume.is_some() && args.commit_rows.is_none() {
+        Args::command()
+            .error(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "--resume requires --commit-rows",
+            )
+            .exit();
+    }
+    run(args).map_err(outcome::diagnostic)
 }
 
 #[cfg(test)]
