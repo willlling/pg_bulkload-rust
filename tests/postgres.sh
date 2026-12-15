@@ -17,3 +17,4 @@ python3 tests/checkpoints.py "$root"
 postgres --version
 python3 tests/partition_conflicts.py "$root"
 PGTEST_SOCKET="$root" cargo test --locked --test cli --test transactions -- --ignored
+python3 tests/timezone.py "$root"
