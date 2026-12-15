@@ -37,7 +37,7 @@ PGHOST=db.example.org PGPORT=5432 PGDATABASE=demo PGUSER=importer \
   --schema public --table notes --column id --column note --header examples/data.csv
 ```
 
-- TCP 强制 TLS。rustls 仅信任 `--ca-file` 指定的 PEM 根证书，校验证书链、有效期和主机名。无明文回退，不使用系统根库、客户端证书或吊销列表。请保护 CA 文件及其父目录。PGSSLMODE 不改变行为。
+- TCP 强制 TLS。rustls 仅信任 `--ca-file` 指定的 PEM 根证书，校验证书链、有效期和主机名。无明文回退，不使用系统根库或吊销列表。可另行配对指定 [`--cert-file` 和 `--key-file` 启用客户端证书](docs/mtls.md)。请保护 CA 文件及其父目录。PGSSLMODE 不改变行为。
 - 服务端应配置 `hostssl`、`scram-sha-256` 和 SCRAM 密码验证器。驱动强制通道绑定（SCRAM-SHA-256-PLUS），拒绝 trust、明文口令、MD5 和无通道绑定的认证。需要驱动支持的证书签名算法（如 RSA SHA-256），不适用于中途终止 TLS 且不支持相同通道绑定的代理。
 - 两个密码来源必须且只能选一个。优先用私有目录中的普通文件（0600 或 0400，拒绝末级符号链接和组或其他用户权限），最多 4096 字节，允许一个末尾 LF 或 CRLF。也可将示例的 `--password-file /secure/importer.pass` 换为 `--password-env`，由密钥管理工具预先注入 `PGBULK_PASSWORD`。环境变量可能被同权限进程读取。密码为非空 UTF-8 单行，保留空格，禁止 NUL。不要把密码写在命令里或启用 shell 跟踪。
 - TCP 从解析主机到认证完成总计限时 10 秒，包含所有地址尝试。文件读取、认证后的查询、COPY 和提交不受此期限约束。连接失败时先检查主机与端口、TLS、CA 与证书名称，28P01 表示凭据无效。不会输出服务端认证错误详情。

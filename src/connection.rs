@@ -1,3 +1,5 @@
+mod identity;
+
 use anyhow::{Context, Result, anyhow, ensure};
 use postgres::{
     Client, Config, NoTls,
@@ -28,6 +30,8 @@ pub struct Connection {
     /// Trusted PEM root certificates for TCP
     #[arg(long, requires = "tcp")]
     ca_file: Option<PathBuf>,
+    #[command(flatten)]
+    identity: identity::Identity,
     /// Read a single password from a private regular file
     #[arg(long, group = "credential", requires = "tcp")]
     password_file: Option<PathBuf>,
@@ -40,17 +44,22 @@ pub struct Connection {
     timezone: Option<String>,
 }
 
-fn private_password(path: &Path) -> Result<String> {
+fn private_file(path: &Path, label: &str) -> Result<std::fs::File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
-        .context("cannot open password file")?;
+        .with_context(|| format!("cannot open {label} file"))?;
     let meta = file.metadata()?;
     ensure!(
         meta.is_file() && meta.mode() & 0o077 == 0,
-        "password file must be a private regular file (chmod 600)"
+        "{label} file must be a private regular file (chmod 600)"
     );
+    Ok(file)
+}
+
+fn private_password(path: &Path) -> Result<String> {
+    let file = private_file(path, "password")?;
     let mut value = String::new();
     file.take(4097)
         .read_to_string(&mut value)
@@ -65,7 +74,7 @@ fn private_password(path: &Path) -> Result<String> {
     Ok(value)
 }
 
-fn tls(path: &Path) -> Result<MakeRustlsConnect> {
+fn tls(path: &Path, identity: &identity::Identity) -> Result<MakeRustlsConnect> {
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_file_iter(path).context("cannot open CA file")? {
         roots
@@ -73,11 +82,16 @@ fn tls(path: &Path) -> Result<MakeRustlsConnect> {
             .context("invalid CA certificate")?;
     }
     ensure!(!roots.is_empty(), "no certificates in CA file");
-    let config =
+    let builder =
         ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
             .with_safe_default_protocol_versions()?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+            .with_root_certificates(roots);
+    let config = match identity.read()? {
+        None => builder.with_no_client_auth(),
+        Some(credentials) => builder
+            .with_client_auth_cert(credentials.chain, credentials.key)
+            .map_err(|_| anyhow!("invalid or mismatched client certificate and key"))?,
+    };
     Ok(MakeRustlsConnect::new(config))
 }
 
@@ -103,7 +117,7 @@ fn connection_error(error: postgres::Error) -> anyhow::Error {
     use rustls::CertificateError;
     use std::error::Error;
     if error.code() == Some(&postgres::error::SqlState::INVALID_PASSWORD) {
-        return anyhow!("SCRAM authentication failed (28P01)");
+        return anyhow!("authentication failed (28P01): check password and client identity");
     }
     let tls_error = error
         .source()
@@ -130,7 +144,10 @@ impl Connection {
     fn connect_tcp(&self, mut config: Config) -> Result<Client> {
         let host = env::var("PGHOST").context("set PGHOST to a DNS name or IP address")?;
         ServerName::try_from(host.as_str()).context("invalid TCP host")?;
-        let tls = tls(self.ca_file.as_deref().context("missing CA file")?)?;
+        let tls = tls(
+            self.ca_file.as_deref().context("missing CA file")?,
+            &self.identity,
+        )?;
         let password = if self.password_env {
             env::var("PGBULK_PASSWORD")
                 .map_err(|_| anyhow!("missing or invalid PGBULK_PASSWORD"))?

@@ -87,7 +87,7 @@ fail_load() {
         echo "unexpected import success" >&2
         exit 1
     fi
-    grep -q "$pattern" "$root/errors"
+    grep -q "$pattern" "$root/errors" || { echo "unexpected diagnostic (expected $pattern)" >&2; exit 1; }
     cat "$root/errors" >>"$root/output"
     [[ $(sql -c 'SELECT count(*) FROM notes') == 0 ]]
 }
@@ -96,6 +96,9 @@ printf '6,test\n' >"$root/input"
 fail_load 'issuer' --ca-file "$root/other.pem" --password-file "$root/password" "$root/input"
 PGHOST=127.0.0.1 fail_load 'does not match' "${good[@]}" "$root/input"
 fail_load 28P01 --ca-file "$root/ca.pem" --password-file "$root/wrong" "$root/input"
+
+# shellcheck disable=SC1091
+source tests/mtls.bash
 
 # One header spans two physical lines. Batch two starts with a multiline duplicate.
 sql -c "CREATE TABLE events (
@@ -211,7 +214,9 @@ load --tcp "${good[@]}" --control "$root/zone.ctl" --column instant --column wal
 pg_ctl -D "$data" -m fast -w stop
 start off
 fail_load 'TLS handshake' "${good[@]}" "$root/input"
-if grep -Fq -f "$root/password" -f "$root/wrong" "$root/output" "$root/rejects" "$root"/*.jsonl "$root/server.log" "$root/setup.log"; then
+awk 'length >= 48 || /BEGIN .*PRIVATE KEY/' "$root"/*.key >"$root/patterns"
+if grep -Fq -f "$root/patterns" -f "$root/password" -f "$root/wrong" \
+    "$root/output" "$root/rejects" "$root"/*.jsonl "$root"/*.log; then
     echo 'credential leak' >&2
     exit 1
 fi
