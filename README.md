@@ -1,6 +1,6 @@
 # pg-bulkload-rust
 
-独立编写的 Rust 客户端，使用 PostgreSQL 驱动通过 `COPY FROM STDIN` 向已有表追加 UTF-8 CSV。参考 [ossc-db/pg_bulkload](https://github.com/ossc-db/pg_bulkload) 的[文件、stdin 与坏行处理场景](https://ossc-db.github.io/pg_bulkload/pg_bulkload.html)，CSV 语义参考 [PostgreSQL COPY](https://www.postgresql.org/docs/17/sql-copy.html)。不包含上游实现，通过 `--control` 支持[有限的 CSV 控制文件子集](docs/control.md)，要求显式选择 `WRITER=BUFFERED`，不兼容全套上游选项。无需扩展，不支持 DIRECT、绕过 WAL、直接操作数据库文件、自动建表或覆盖已有行。
+独立编写的 Rust 客户端，使用 PostgreSQL 驱动通过 `COPY FROM STDIN` 向已有表追加 UTF-8 CSV。参考 [ossc-db/pg_bulkload](https://github.com/ossc-db/pg_bulkload) 的[文件、stdin 与坏行处理场景](https://ossc-db.github.io/pg_bulkload/pg_bulkload.html)，CSV 语义参考 [PostgreSQL COPY](https://www.postgresql.org/docs/17/sql-copy.html)。不包含上游实现，通过 `--control` 支持[有限的 CSV 控制文件子集](docs/control.md)，要求显式选择 `WRITER=BUFFERED`，不兼容全套上游选项。无需扩展，不支持 DIRECT、绕过 WAL、直接操作数据库文件、自动创建目标表。默认只追加，显式 `--truncate` 或 `--upsert 约束名` 可在[单事务内替换或按键更新](docs/transactional-writes.md)。
 
 ## 快速开始
 
@@ -100,7 +100,7 @@ printf '%s\n' 'bad,编号错误' '8,新增' |
 - `--max-data-errors M` 计列数错误、上述五种类型或范围错误、23502、具名 CHECK 违反 23514（无匹配分区或写错叶分区均终止）。结构损坏和外键 23503 始终终止，避免二分重试时父行尚未插入导致误拒。系统、连接、事务、取消和提交阶段的错误均不能抵扣额度。
 - 两类分别允许恰好 N 或 M 条。任一类多一条，记录该条后整次回滚，包括已完成的 COPY 批次。成功时 stdout 仍显示总计。新模式的 0600 JSON Lines 按输入顺序记录 `record`（从 1 开始的数据记录序号，不含表头）、`line`（物理起始行）、`category`（duplicate 或 data）、`count`（本类累计数）和 `reason`（客户端生成）。不写 raw 或数据库错误原文。回滚后文件仍保留。
 
-[上游 pg_bulkload 文档](https://ossc-db.github.io/pg_bulkload/pg_bulkload.html)将 `PARSE_ERRORS` 与 `DUPLICATE_ERRORS` 默认设为 0，支持 -1 或 INFINITE。按文档，达到正阈值时前者停止读取并提交已载入数据，后者回滚整次导入。上游解析错误还涵盖编码转换、FILTER 等情形。`ON_DUPLICATE_KEEP` 默认 NEW，可删除旧行、保留输入中较晚的行，OLD 保留已有行。本工具只通过 COPY 追加，保留策略接近 OLD，不支持 NEW、无限额度或超限后部分提交。
+[上游 pg_bulkload 文档](https://ossc-db.github.io/pg_bulkload/pg_bulkload.html)将 `PARSE_ERRORS` 与 `DUPLICATE_ERRORS` 默认设为 0，支持 -1 或 INFINITE。按文档，达到正阈值时前者停止读取并提交已载入数据，后者回滚整次导入。上游解析错误还涵盖编码转换、FILTER 等情形。`ON_DUPLICATE_KEEP` 默认 NEW，可删除旧行、保留输入中较晚的行，OLD 保留已有行。本工具的坏行隔离通过 COPY 追加，保留策略接近 OLD。独立的 `--upsert` 只更新指定非键列。隔离模式不支持 NEW、无限额度或超限后部分提交。
 
 ## 验证
 
@@ -112,7 +112,7 @@ bash tests/postgres.sh
 bash tests/tls.sh
 ```
 
-请以非 root 用户运行两个脚本，并在 PATH 中提供同一版本的 initdb、pg_ctl、postgres 和 psql。postgres.sh 调用 date-order.sh 时用 psql 设置角色并核对日期，tls.sh 用它建表并核对导入结果。Rust 客户端运行时无需 psql。TLS 脚本另需支持 SSL 的 PostgreSQL、Python 3 和 OpenSSL（支持 -addext）。CI 覆盖 PostgreSQL 16 和 17。脚本在私有临时目录创建独立集群，退出时停库并清理。
+请以非 root 用户运行两个脚本，并在 PATH 中提供同一版本的 initdb、pg_ctl、postgres 和 psql。postgres.sh 还需 Python 3，调用 date-order.sh 时用 psql 设置角色并核对日期，tls.sh 用它建表并核对导入结果。Rust 客户端运行时无需 psql。TLS 脚本另需支持 SSL 的 PostgreSQL、Python 3 和 OpenSSL（支持 -addext）。CI 覆盖 PostgreSQL 16 和 17。脚本在私有临时目录创建独立集群，退出时停库并清理。
 
 - `postgres.sh` 禁用 TCP，仅在私有套接字上启用 trust，执行默认跳过的 live 测试，包括跨批回滚、隔离、超限、触发器吞行及模拟系统错误。
 - `tls.sh` 只监听回环地址，生成临时 CA、服务证书和一次性 SCRAM 用户，通过 pg_stat_ssl 记录导入会话的加密状态。验证字段精确值、两种密码来源、隔离和严格回滚，检查错误 CA、名称不匹配、错误密码与无 TLS 服务均失败且无写入。还会通过控制文件从 stdin 导入跨批数据，验证两类错误分别超限后的回滚、重试、默认日期顺序及拒绝日志脱敏，并扫描输出、拒绝文件和服务日志中的测试密码。
