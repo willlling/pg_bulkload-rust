@@ -27,6 +27,8 @@ printf '%s\n' '5;NULL' 'bad;无效编号' '6;"NULL"' |
 
 第二次导入应显示 `read=3 accepted=2 rejected=1 committed=2`。编号 5 的 note 为 NULL，编号 6 的 note 为文本 NULL。文件参数省略或为 `-` 时读取 stdin。
 
+普通大文件可显式加 `--threads 4`，由 4 个工作线程并行解析 CSV。默认仍为串行。数据库端始终使用一个连接和一笔事务。详见[适用条件、内存和实测](docs/parallel.md)。
+
 ## TCP、证书与密码
 
 显式传入 `--tcp`，将 PGHOST 设为一个与服务证书 SAN 匹配的 DNS 名称或 IP 地址（IP 必须有对应的 IP SAN）。以下示例假设已由管理员配置好服务器、可信 CA 文件、私有密码文件和目标表。普通登录角色只需连接数据库、使用 schema 和插入指定列的权限。默认值使用序列等对象时可能还需相应权限。

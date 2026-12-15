@@ -6,6 +6,9 @@ pub const MAX_BYTES: usize = 4 * 1024 * 1024;
 
 const REUSE_BYTES: usize = 128;
 
+pub mod parallel;
+
+#[derive(Clone)]
 pub struct Dialect {
     delimiter: u8,
     quote: u8,

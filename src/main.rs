@@ -46,6 +46,9 @@ struct Args {
     /// Defaults to the quote character
     #[arg(long)]
     escape: Option<char>,
+    /// CSV parser workers for regular files (2–8). COPY stays serial.
+    #[arg(long, conflicts_with = "control", value_parser = clap::value_parser!(u8).range(2..=8))]
+    threads: Option<u8>,
     /// Unquoted NULL token
     #[arg(long, default_value = "")]
     null: String,
@@ -92,6 +95,17 @@ struct Args {
 }
 
 mod budget;
+mod modes;
+
+impl Args {
+    // Register mode conflicts before clap parses, leaving validation of the
+    // resulting arguments independent of how the command was assembled.
+    fn parse() -> Self {
+        use clap::{CommandFactory, FromArgMatches};
+        let mut matches = modes::conflicts(Self::command()).get_matches();
+        Self::from_arg_matches_mut(&mut matches).unwrap_or_else(|err| err.exit())
+    }
+}
 
 fn ident(s: &str) -> Result<String> {
     ensure!(
@@ -272,7 +286,7 @@ impl Load {
     fn stream(
         &mut self,
         mut tx: Option<&mut Transaction>,
-        mut records: Records<impl BufRead>,
+        mut records: csv::parallel::Input<impl BufRead>,
         width: usize,
         header: bool,
         mapping: Option<&mapping::Mapping>,
@@ -359,9 +373,13 @@ fn import(args: Args) -> Result<()> {
             schema: args.schema.context("missing schema")?,
             table: args.table.context("missing table")?,
             dialect: Dialect::new(args.delimiter, args.quote, args.escape, args.null)?,
-            file: (args.input.as_os_str() != "-")
-                .then(|| File::open(args.input))
-                .transpose()?,
+            file: if args.threads.is_some() {
+                Some(csv::parallel::open(&args.input)?)
+            } else {
+                (args.input.as_os_str() != "-")
+                    .then(|| File::open(args.input))
+                    .transpose()?
+            },
             skip: 0,
             limit: u64::MAX,
         }
@@ -410,6 +428,7 @@ fn import(args: Args) -> Result<()> {
         })
         .transpose()?;
     let records = records.window(source.skip, source.limit);
+    let records = csv::parallel::Input::new(records, args.threads)?;
     let mut load = Load {
         sql,
         target: (source.schema, source.table),
