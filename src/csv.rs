@@ -121,11 +121,21 @@ impl<R: BufRead> Records<R> {
 
     fn record(&mut self) -> Result<Option<Row>> {
         let line = self.line;
-        self.read()
+        self.read(None)
             .with_context(|| format!("CSV starting at line {line}"))
     }
 
-    fn read(&mut self) -> Result<Option<Row>> {
+    // Only called before windowing, on the original stream. NULL tokens
+    // apply to data, never to column names.
+    pub fn header_names(&mut self) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        self.read(Some(&mut names))
+            .context("CSV header at line 1")?
+            .context("missing header")?;
+        Ok(names)
+    }
+
+    fn read(&mut self, mut names: Option<&mut Vec<String>>) -> Result<Option<Row>> {
         if self.input.peek().is_none() {
             return Ok(None);
         }
@@ -165,7 +175,10 @@ impl<R: BufRead> Records<R> {
                 }
             }
             // Canonical COPY CSV quotes every non-null value, including empty strings and \.
-            if quoted || value != self.dialect.null.as_bytes() {
+            if let Some(fields) = &mut names {
+                ensure!(fields.len() < 1600, "too many header fields");
+                fields.push(std::str::from_utf8(&value)?.to_owned());
+            } else if quoted || value != self.dialect.null.as_bytes() {
                 row.copy.push(b'"');
                 for &c in &value {
                     if c == b'"' {
@@ -217,6 +230,21 @@ mod tests {
             .next()?
             .context("no row")
     }
+    #[test]
+    fn header_keeps_buffered_data_and_line_numbers() {
+        for size in 1..=32 {
+            let data = "NULL,\"a\"\"b,\n中\"\r\nNULL,x\r\n";
+            let reader = std::io::BufReader::with_capacity(size, data.as_bytes());
+            let mut records =
+                Records::new(reader, Dialect::new(',', '"', None, "NULL".into()).unwrap());
+            assert_eq!(records.header_names().unwrap(), ["NULL", "a\"b,\n中"]);
+            let first = records.next().unwrap().unwrap();
+            assert_eq!(first.line, 3);
+            assert_eq!(first.copy, b",\"x\"\n");
+            assert!(records.next().unwrap().is_none());
+        }
+    }
+
     #[test]
     fn skip_across_reader_boundaries() {
         for size in 1..=12 {
