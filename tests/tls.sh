@@ -34,6 +34,7 @@ initdb --no-locale -E UTF8 -U admin --auth-local=trust --auth-host=reject -D "$d
 # Permit SCRAM even without TLS so a client downgrade would be observable.
 printf '%s\n' 'local all admin trust' 'host postgres importer,second:role 127.0.0.1/32 scram-sha-256' \
     'host postgres importer,second:role ::1/128 scram-sha-256' \
+    'hostssl postgres iam 127.0.0.1/32 password' 'hostssl postgres iam ::1/128 password' \
     'hostssl postgres unbound 127.0.0.1/32 trust' 'hostssl postgres unbound ::1/128 trust' >"$data/pg_hba.conf"
 printf '%s\n' "listen_addresses='127.0.0.1,::1'" "port=$PGPORT" "unix_socket_directories='$root'" \
     "ssl_cert_file='$root/server.pem'" "ssl_key_file='$root/server.key'" \
@@ -108,6 +109,8 @@ fi
 fail_load 'issuer' --ca-file "$root/other.pem" --password-file "$root/password" "$root/input"
 PGHOST=127.0.0.1 fail_load 'does not match' "${good[@]}" "$root/input"
 fail_load 28P01 --ca-file "$root/ca.pem" --password-file "$root/wrong" "$root/input"
+
+python3 tests/iam.py "$root" "$bin"
 
 # shellcheck disable=SC1091
 source tests/mtls.bash
