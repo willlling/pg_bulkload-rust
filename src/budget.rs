@@ -14,6 +14,24 @@ pub struct Budgets {
     data: Counter,
 }
 
+#[derive(Debug)]
+pub struct Exceeded {
+    category: &'static str,
+    pub line: u64,
+    count: u64,
+}
+
+impl std::fmt::Display for Exceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} error limit exceeded at line {} (count={})",
+            self.category, self.line, self.count
+        )
+    }
+}
+impl std::error::Error for Exceeded {}
+
 impl Budgets {
     pub fn new(duplicate: Option<u64>, data: Option<u64>) -> Option<Self> {
         if duplicate.is_none() && data.is_none() {
@@ -53,8 +71,11 @@ impl Budgets {
         writeln!(log, "{entry}")?;
         ensure!(
             counter.count <= counter.limit,
-            "{category} error limit exceeded at line {line} (count={})",
-            counter.count
+            Exceeded {
+                category,
+                line,
+                count: counter.count
+            }
         );
         Ok(())
     }

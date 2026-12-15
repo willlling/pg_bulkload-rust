@@ -18,6 +18,7 @@ mod control;
 mod mapping;
 
 #[derive(Parser)]
+#[command(mut_args = prefix::conflicts)]
 #[command(
     version,
     about = "Stream UTF-8 CSV into PostgreSQL over a trusted socket or verified TLS"
@@ -76,6 +77,9 @@ struct Args {
         group = "limits"
     )]
     max_duplicate_errors: Option<u64>,
+    /// Keep completed batches on data limit overflow (regular file, width or NOT NULL only)
+    #[arg(long, value_parser = ["commit-prefix"], requires_all = ["max_data_errors", "rejects"])]
+    on_error_limit: Option<String>,
     /// Maximum width and supported data errors. Duplicates default to zero.
     #[arg(
         long,
@@ -146,6 +150,7 @@ fn statement(columns: &[String], schema: &str, table: &str) -> Result<String> {
 
 #[derive(Default)]
 struct Stats {
+    stopped: Option<prefix::Stop>,
     read: u64,
     rejected: u64,
     accepted: u64,
@@ -162,9 +167,12 @@ struct Load {
     target: (String, String),
     limit: u64,
     budgets: Option<budget::Budgets>,
+    policy: Option<prefix::Policy>,
     log: Option<File>,
     stats: Stats,
 }
+
+mod prefix;
 
 fn reason(code: &str) -> Option<&'static str> {
     Some(match code {
@@ -257,6 +265,9 @@ impl Load {
                     code != "23503",
                     "COPY failed (SQLSTATE 23503 foreign key violation), cannot safely isolate rows"
                 );
+                if let Some(policy) = &self.policy {
+                    policy.verify(&e)?;
+                }
                 let Some(description) = reason(code) else {
                     bail!("COPY failed (SQLSTATE {code})")
                 };
@@ -318,6 +329,13 @@ impl Load {
             mapping.validate(t)?;
         }
         let mut batch = Vec::new();
+        if self.policy.is_some() {
+            return self.prefix_stream(
+                tx.context("prefix requires transaction")?,
+                || records.next(),
+                width,
+            );
+        }
         let mut bytes = 0;
         let plan = if let Some(target) = &self.staged {
             Some(target.prepare(
@@ -391,6 +409,7 @@ fn import(args: Args) -> Result<()> {
     let source = if let Some(path) = &args.control {
         control::parse(path, args.rejects.is_some())?
     } else {
+        prefix::Policy::validate(&args)?;
         control::Source {
             schema: args.schema.context("missing schema")?,
             table: args.table.context("missing table")?,
@@ -412,6 +431,10 @@ fn import(args: Args) -> Result<()> {
             "rejects path must be new"
         );
     }
+    let policy = args
+        .on_error_limit
+        .map(|_| prefix::Policy::new(&source, &args.column))
+        .transpose()?;
     let dialect = source.dialect;
     let reader: Box<dyn BufRead> = match source.file {
         None => Box::new(io::stdin().lock()),
@@ -458,6 +481,7 @@ fn import(args: Args) -> Result<()> {
         target: (source.schema, source.table),
         limit: args.max_errors.unwrap_or(0),
         budgets: budget::Budgets::new(args.max_duplicate_errors, args.max_data_errors),
+        policy,
         log,
         stats: Stats::default(),
         date_order: args.date_order,

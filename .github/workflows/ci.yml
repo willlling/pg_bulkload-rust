@@ -44,3 +44,4 @@ jobs:
       - name: Test COPY, partition conflicts and rollback on PostgreSQL ${{ matrix.pg }}
         run: bash tests/postgres.sh
       - run: bash tests/tls.sh
+      - run: python3 tests/prefix.py

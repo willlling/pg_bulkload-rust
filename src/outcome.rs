@@ -60,6 +60,18 @@ pub fn finish(tx: Option<Transaction<'_>>, result: Result<()>, s: Stats) -> Resu
     } else {
         0
     };
+    if let Some(stop) = s.stopped {
+        bail!(
+            "data error limit exceeded at line {}: read={} rejected={} committed={} skipped={} last_complete_record={} next_record={}. Verify target and unchanged input, then extract the suffix from next_record (logical data records excluding header). Do not replay the whole file.",
+            stop.line,
+            s.read,
+            s.rejected,
+            committed,
+            stop.skipped,
+            committed + stop.skipped,
+            committed + stop.skipped + 1
+        );
+    }
     let summary = format!(
         "read={} accepted={} rejected={} committed={}",
         s.read, s.accepted, s.rejected, committed
