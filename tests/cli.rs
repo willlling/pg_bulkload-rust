@@ -143,12 +143,29 @@ fn tcp_options_and_offline_mode() {
             success,
         );
     }
+    feed(
+        cli()
+            .env_clear()
+            .env("SSL_CERT_FILE", "/missing/roots")
+            .args(["--tcp", "--system-roots", "--password-env", "--dry-run"]),
+        "1,b\n",
+        true,
+    );
     for invalid in [
         vec!["--tcp"],
         vec!["--tcp", "--password-env"],
         tcp.to_vec(),
         vec!["--password-env"],
         vec!["--ca-file", "ca"],
+        vec!["--system-roots"],
+        vec!["--tcp", "--system-roots"],
+        vec![
+            "--tcp",
+            "--system-roots",
+            "--ca-file",
+            "ca",
+            "--password-env",
+        ],
         vec![
             "--tcp",
             "--ca-file",

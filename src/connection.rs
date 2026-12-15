@@ -26,14 +26,17 @@ mod timezone;
 pub struct Connection {
     /// Use verified TLS and SCRAM over TCP to PGHOST (10 second connection deadline)
     /// with PGPASSFILE, --password-file or --password-env
-    #[arg(long, requires = "ca_file")]
+    #[arg(long, requires = "trust")]
     tcp: bool,
     /// Require plain SCRAM-SHA-256 over verified TLS to a trusted session pool (no channel binding)
     #[arg(long, requires = "tcp", conflicts_with = "dry_run")]
     pool_scram: bool,
-    /// Trusted PEM root certificates for TCP
-    #[arg(long, requires = "tcp")]
+    /// Trust only these PEM roots for TCP
+    #[arg(long, requires = "tcp", group = "trust")]
     ca_file: Option<PathBuf>,
+    /// Trust native roots for TCP (SSL_CERT_FILE / SSL_CERT_DIR override platform discovery)
+    #[arg(long, requires = "tcp", group = "trust")]
+    system_roots: bool,
     #[command(flatten)]
     identity: identity::Identity,
     /// Read a single password from a private regular file
@@ -78,7 +81,7 @@ fn private_password(path: &Path) -> Result<String> {
     Ok(value)
 }
 
-fn tls(path: &Path, identity: &identity::Identity) -> Result<MakeRustlsConnect> {
+fn file_roots(path: &Path) -> Result<RootCertStore> {
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_file_iter(path).context("cannot open CA file")? {
         roots
@@ -86,6 +89,29 @@ fn tls(path: &Path, identity: &identity::Identity) -> Result<MakeRustlsConnect> 
             .context("invalid CA certificate")?;
     }
     ensure!(!roots.is_empty(), "no certificates in CA file");
+    Ok(roots)
+}
+
+fn system_roots() -> Result<RootCertStore> {
+    let native = rustls_native_certs::load_native_certs();
+    // Native errors may contain paths and certificate details.
+    ensure!(native.errors.is_empty(), "cannot load system roots");
+    let mut roots = RootCertStore::empty();
+    // Platform bundles can contain legacy certificates unsupported by WebPKI.
+    roots.add_parsable_certificates(native.certs);
+    ensure!(!roots.is_empty(), "no usable system roots");
+    Ok(roots)
+}
+
+#[test]
+#[ignore = "requires a populated platform trust store"]
+fn platform_roots() {
+    assert!(env::var_os("SSL_CERT_FILE").is_none());
+    assert!(env::var_os("SSL_CERT_DIR").is_none());
+    system_roots().unwrap();
+}
+
+fn tls(roots: RootCertStore, identity: &identity::Identity) -> Result<MakeRustlsConnect> {
     let builder =
         ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
             .with_safe_default_protocol_versions()?
@@ -132,7 +158,7 @@ fn connection_error(error: postgres::Error) -> anyhow::Error {
         .and_then(|e| e.downcast_ref::<rustls::Error>());
     match tls_error {
         Some(rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)) => {
-            anyhow!("TLS certificate issuer is not trusted by the supplied CA")
+            anyhow!("TLS certificate issuer is not trusted by the selected roots")
         }
         Some(rustls::Error::InvalidCertificate(
             CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
@@ -173,10 +199,12 @@ impl Connection {
     ) -> Result<Client> {
         let host = env::var("PGHOST").context("set PGHOST to a DNS name or IP address")?;
         ServerName::try_from(host.as_str()).context("invalid TCP host")?;
-        let tls = tls(
-            self.ca_file.as_deref().context("missing CA file")?,
-            &self.identity,
-        )?;
+        let roots = match (self.ca_file.as_deref(), self.system_roots) {
+            (Some(path), false) => file_roots(path)?,
+            (None, true) => system_roots()?,
+            _ => return Err(anyhow!("select exactly one of --ca-file or --system-roots")),
+        };
+        let tls = tls(roots, &self.identity)?;
         let password = if self.password_env {
             env::var("PGBULK_PASSWORD")
                 .map_err(|_| anyhow!("missing or invalid PGBULK_PASSWORD"))?

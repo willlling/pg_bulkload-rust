@@ -39,7 +39,9 @@ PGHOST=db.example.org PGPORT=5432 PGDATABASE=demo PGUSER=importer \
   --schema public --table notes --column id --column note --header examples/data.csv
 ```
 
-- TCP 强制 TLS。rustls 仅信任 `--ca-file` 指定的 PEM 根证书，校验证书链、有效期和主机名。无明文回退，不使用系统根库或吊销列表。可另行配对指定 [`--cert-file` 和 `--key-file` 启用客户端证书](docs/mtls.md)。请保护 CA 文件及其父目录。PGSSLMODE 不改变行为。
+- TCP 强制 TLS。必须在 `--ca-file` 和 `--system-roots` 中选一项。rustls 按 verify-full 校验证书链、有效期和主机名，不回退到明文，不检查吊销列表。可另行配对指定 [`--cert-file` 和 `--key-file` 启用客户端证书](docs/mtls.md)。请保护 CA 文件及其父目录。PGSSLMODE 不改变行为。
+- `--ca-file` 仅信任指定的 PEM 根证书。若希望信任系统中的更多签发机构，可将示例中的 `--ca-file /secure/db-ca.pem` 整段替换为 `--system-roots`。两种来源不合并、不相互回退。Unix 套接字不接受这两个选项，`--dry-run` 只检查参数组合。
+- `--system-roots` 通过 rustls-native-certs 从 Linux 的 OpenSSL 证书路径或 macOS 的用户、管理员和系统信任设置加载根证书，验证仍由 rustls 执行。请确保进程环境可信，尤其是 `SSL_CERT_FILE` 和 `SSL_CERT_DIR`，它们可覆盖平台发现。要使用平台默认根库，请取消设置这两个变量。加载器报错或没有可用根证书时连接失败，rustls 会跳过无法解析的旧证书。
 - 服务端应配置 `hostssl`、`scram-sha-256` 和 SCRAM 密码验证器。驱动强制通道绑定（SCRAM-SHA-256-PLUS），拒绝 trust、明文口令、MD5 和无通道绑定的认证。需要驱动支持的证书签名算法（如 RSA SHA-256），不适用于中途终止 TLS 且不支持相同通道绑定的代理。
 - TCP 必须且只能选择一种密码来源。可显式设置 [PGPASSFILE](docs/pgpass.md) 按连接匹配，或使用以下两种单密码方式之一。优先用私有目录中的普通文件（0600 或 0400，拒绝末级符号链接和组或其他用户权限），最多 4096 字节，允许一个末尾 LF 或 CRLF。也可将示例的 `--password-file /secure/importer.pass` 换为 `--password-env`，由密钥管理工具预先注入 `PGBULK_PASSWORD`。环境变量可能被同权限进程读取。密码为非空 UTF-8 单行，保留空格，禁止 NUL。不要把密码写在命令里或启用 shell 跟踪。
 - TCP 从解析主机到认证完成总计限时 10 秒，包含所有地址尝试。文件读取、认证后的查询、COPY 和提交不受此期限约束。连接失败时先检查主机与端口、TLS、CA 与证书名称，28P01 表示凭据无效。不会输出服务端认证错误详情。
@@ -129,4 +131,4 @@ bash tests/tls.sh
 请以非 root 用户运行两个脚本，并在 PATH 中提供同一版本的 initdb、pg_ctl、postgres 和 psql。postgres.sh 还需 Python 3，调用 date-order.sh 时用 psql 设置角色并核对日期，tls.sh 用它建表并核对导入结果。Rust 客户端运行时无需 psql。TLS 脚本另需支持 SSL 的 PostgreSQL、Python 3 和 OpenSSL（支持 -addext）。CI 覆盖 PostgreSQL 16 和 17。脚本在私有临时目录创建独立集群，退出时停库并清理。
 
 - `postgres.sh` 禁用 TCP，仅在私有套接字上启用 trust，执行默认跳过的 live 测试，包括跨批回滚、隔离、超限、触发器吞行及模拟系统错误。
-- `tls.sh` 只监听回环地址，生成临时 CA、服务证书和一次性 SCRAM 用户，通过 pg_stat_ssl 记录导入会话的加密状态。验证字段精确值、两种密码来源、隔离和严格回滚，检查错误 CA、名称不匹配、错误密码与无 TLS 服务均失败且无写入。还会通过控制文件从 stdin 导入跨批数据，验证两类错误分别超限后的回滚、重试、默认日期顺序及拒绝日志脱敏，并扫描输出、拒绝文件和服务日志中的测试密码。
+- `tls.sh` 只监听回环地址，生成临时 CA、服务证书和一次性 SCRAM 用户，通过 pg_stat_ssl 记录导入会话的加密状态。先用实际平台根库拒绝临时 CA，再用进程内的 `SSL_CERT_FILE` 指定临时根，验证直连、PGPASSFILE、mTLS 和可选会话池。测试不安装任何证书。Linux 和 macOS 构建另用 `env -u SSL_CERT_FILE -u SSL_CERT_DIR cargo test --locked platform_roots -- --ignored` 检查实际根库非空。脚本验证字段精确值、三种密码来源、隔离和严格回滚，检查错误 CA、名称不匹配、错误密码与无 TLS 服务均失败且无写入。还会通过控制文件从 stdin 导入跨批数据，验证两类错误分别超限后的回滚、重试、默认日期顺序及拒绝日志脱敏，并扫描输出、拒绝文件和服务日志中的测试密码。
