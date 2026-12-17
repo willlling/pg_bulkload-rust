@@ -28,10 +28,15 @@ def sql(query):
 
 
 def load(*extra, success=False, expected="", host="localhost", ca="ca", secret=None,
-         path="input"):
+         path="input", system=False):
     args = [binary, "--tcp", "--schema", "public", "--table", "notes",
-            "--column", "id", "--column", "note", "--ca-file", root / f"{ca}.pem"]
+            "--column", "id", "--column", "note"]
     settings = dict(env, PGHOST=host)
+    if system:
+        args.append("--system-roots")
+        settings["SSL_CERT_FILE"] = str(root / f"{ca}.pem")
+    else:
+        args.extend(["--ca-file", root / f"{ca}.pem"])
     if secret is None:
         args.extend(["--password-file", root / "password"])
     else:
@@ -80,6 +85,13 @@ server_tls_ca_file = {root}/ca.pem
             mode = "--pool-scram"
             if method == "scram-sha-256":
                 load(expected="TCP connection failed")
+                load(system=True, expected="TCP connection failed")
+                load(mode, system=True, ca="other", expected="issuer")
+                load(mode, system=True, host="127.0.0.1", expected="does not match")
+                assert sql("SELECT count(*) FROM notes") == "0"
+                load(mode, system=True, success=True, expected="committed=1")
+                assert sql("SELECT id,encrypted,path FROM notes") == "6|t|pg_catalog"
+                sql("TRUNCATE notes")
                 load(mode, ca="other", expected="issuer")
                 load(mode, host="127.0.0.1", expected="does not match")
                 load(mode, secret=wrong, expected="TCP connection failed")

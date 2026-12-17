@@ -26,6 +26,13 @@ jobs:
           test "$(uname -m)" = '${{ matrix.arch }}'
           rustup toolchain install 1.94.0 --profile minimal
           RUSTUP_TOOLCHAIN=1.94.0 bash benchmarks/release.sh
+      - name: Verify native root discovery with and without inherited overrides
+        env:
+          RUSTUP_TOOLCHAIN: 1.94.0
+        run: |
+          bash tests/platform-roots.sh
+          # Dependencies are cached. Keep dummy paths away from network requests.
+          CARGO_NET_OFFLINE=true SSL_CERT_FILE=/dev/null SSL_CERT_DIR=/dev/null bash tests/platform-roots.sh
       - name: Compare COPY clients on PostgreSQL 16
         if: runner.os == 'Linux'
         run: |

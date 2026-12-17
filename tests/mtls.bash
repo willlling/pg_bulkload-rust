@@ -64,4 +64,7 @@ PY
 [[ $(sql -c "SELECT id=6 AND encrypted AND peer='/CN=importer:/CN=issuing' FROM notes") == t ]]
 grep -q 22P02 "$root/peer.jsonl"
 sql -c 'TRUNCATE notes'
+SSL_CERT_FILE="$root/ca.pem" load "${args[@]}" "${native[@]}" "${pair[@]}" "$root/input"
+[[ $(sql -c "SELECT id=6 AND encrypted AND peer='/CN=importer:/CN=issuing' FROM notes") == t ]]
+sql -c 'TRUNCATE notes'
 echo 'Verified mTLS chain, role, SCRAM, server identity, key protections and rollback'

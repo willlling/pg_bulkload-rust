@@ -11,7 +11,7 @@ PGPASSFILE=/secure/import.pgpass \
 
 - TCP 只选一种来源。设置 PGPASSFILE 后不要再给 --password-file 或 --password-env，冲突或空路径都会报错。原有 --password-file 仍只读单个密码，PGBULK_PASSWORD 仍需 --password-env 才生效。
 - 不查找主目录中的 .pgpass，忽略 PGPASSWORD。Unix socket 忽略 PGPASSFILE。--dry-run 仅检查选项和来源选择，不打开凭据文件。
-- 仍要求指定可信 CA、校验证书链和主机名并使用 SCRAM 通道绑定。文件在发起网络连接前读取，凭据只用于验证过的 TLS 连接。
+- 仍须用 `--ca-file` 或 `--system-roots` 选择信任根，校验证书链和主机名，默认要求 SCRAM 通道绑定。文件在发起网络连接前读取，凭据只用于验证过的 TLS 连接。
 
 ## 匹配顺序
 

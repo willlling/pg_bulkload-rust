@@ -4,6 +4,7 @@ set -euo pipefail
 umask 077
 unset PGPASSFILE PGPASSWORD PGBULK_PASSWORD
 cargo build --locked
+unset SSL_CERT_FILE SSL_CERT_DIR
 bin=${CARGO_TARGET_DIR:-target}/debug/pg-bulkload-rust
 root=$(mktemp -d /tmp/pgbulk-tls.XXXXXXXX)
 data="$root/data"
@@ -97,6 +98,25 @@ fail_load() {
 source tests/pgpass.bash
 fail_load 22P02 "${good[@]}" "$root/batch"
 printf '6,test\n' >"$root/input"
+# No process overrides: the host store must not trust this disposable CA.
+native=(--system-roots --password-file "$root/password")
+fail_load 'issuer' "${native[@]}" "$root/input"
+(
+    # Override discovery only inside this test. Never install a root.
+    export SSL_CERT_FILE="$root/ca.pem"
+    PGPASSFILE="$root/valid" load "${args[@]}" --system-roots "$root/input"
+    [[ $(sql -c 'SELECT id=6 AND encrypted FROM notes') == t ]]
+    sql -c 'TRUNCATE notes'
+    PGUSER=unbound fail_load 'TCP connection failed' "${native[@]}" "$root/input"
+    PGHOST=127.0.0.1 fail_load 'does not match' "${native[@]}" "$root/input"
+    fail_load 'issuer' --ca-file "$root/other.pem" --password-file "$root/password" "$root/input"
+    SSL_CERT_FILE="$root/other.pem" fail_load 'issuer' "${native[@]}" "$root/input"
+    : >"$root/empty.pem"
+    SSL_CERT_FILE="$root/empty.pem" fail_load 'no usable system roots' "${native[@]}" "$root/input"
+    SSL_CERT_FILE="$root/private-source" fail_load 'cannot load system roots' "${native[@]}" "$root/input"
+    ! grep -q private-source "$root/output" || exit 1
+)
+echo 'Verified platform rejection, process roots, PGPASSFILE, binding and trust isolation'
 fail_load 'TCP connection failed' --pool-scram "${good[@]}" "$root/input"
 if [[ ${GITHUB_ACTIONS:-} == true && ${TEST_POOL:-0} != 1 ]]; then
     echo 'GitHub Actions requires the PgBouncer session pool regression' >&2

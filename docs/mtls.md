@@ -21,6 +21,6 @@ PGHOST=db.example.org PGPORT=5432 PGDATABASE=demo PGUSER=importer \
 hostssl demo importer 127.0.0.1/32 scram-sha-256 clientcert=verify-full
 ```
 
-此例要求受信任的证书链、与角色 importer 相同的证书 CN，以及 SCRAM 密码。遇到 28P01 时检查密码和证书身份。客户端仍校验服务器证书链和 PGHOST，强制 SCRAM-SHA-256-PLUS，不支持仅用证书登录、系统根库或 IAM 令牌获取。
+此例要求受信任的证书链、与角色 importer 相同的证书 CN，以及 SCRAM 密码。遇到 28P01 时检查密码和证书身份。客户端仍校验服务器证书链和 PGHOST，强制 SCRAM-SHA-256-PLUS，不支持仅用证书登录或 IAM 令牌获取。可用 `--system-roots` 替换 `--ca-file /secure/db-ca.pem` 来选择服务端信任根，不影响客户端证书链。
 
 运行 `bash tests/tls.sh` 可在临时集群复现。脚本在原有 TLS 测试后启用上述认证方式，核对写入时的 `pg_stat_ssl.client_dn` 和 `issuer_dn`，测试缺失或错误的证书、私钥、密码以及回滚，并检查进程参数、日志和拒绝文件是否泄露测试凭据。
