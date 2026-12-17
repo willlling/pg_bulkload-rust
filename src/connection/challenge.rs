@@ -1,8 +1,7 @@
-//! Enforce the pool's authentication method on the actual verified TLS stream.
-//! tokio-postgres permits trust, cleartext and MD5 with channel_binding=disable.
-//! Only pass through a single-mechanism AuthenticationSASL (PostgreSQL v3,
-//! length 23, code 10). The driver still performs SCRAM and verifies the server
-//! signature. Reject ambiguous offers, notices and extensions before auth.
+//! Pin the first server frame on verified TLS when SCRAM-PLUS is not required.
+//! With channel binding disabled the driver would otherwise also accept trust,
+//! MD5 or a request for the raw credential. The driver handles the remaining
+//! exchange, including server signature verification for pool SCRAM.
 use postgres::tls::{ChannelBinding, MakeTlsConnect, TlsConnect, TlsStream};
 use std::{
     io,
@@ -11,24 +10,37 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-const OFFER: &[u8] = b"R\0\0\0\x17\0\0\0\x0aSCRAM-SHA-256\0\0";
+const SCRAM: &[u8] = b"R\0\0\0\x17\0\0\0\x0aSCRAM-SHA-256\0\0";
 
-pub(super) struct Pool<T>(pub T);
+const TOKEN: &[u8] = b"R\0\0\0\x08\0\0\0\x03";
 
-impl<S, T: MakeTlsConnect<S>> MakeTlsConnect<S> for Pool<T>
+pub(super) struct Guard<T>(T, &'static [u8]);
+
+impl<T> Guard<T> {
+    pub fn pool(inner: T) -> Self {
+        Self(inner, SCRAM)
+    }
+    pub fn iam(inner: T) -> Self {
+        Self(inner, TOKEN)
+    }
+}
+
+impl<S, T: MakeTlsConnect<S>> MakeTlsConnect<S> for Guard<T>
 where
     <T::TlsConnect as TlsConnect<S>>::Future: Send + 'static,
 {
     type Stream = Checked<T::Stream>;
-    type TlsConnect = Pool<T::TlsConnect>;
+    type TlsConnect = Guard<T::TlsConnect>;
     type Error = T::Error;
 
     fn make_tls_connect(&mut self, domain: &str) -> Result<Self::TlsConnect, Self::Error> {
-        self.0.make_tls_connect(domain).map(Pool)
+        self.0
+            .make_tls_connect(domain)
+            .map(|tls| Guard(tls, self.1))
     }
 }
 
-impl<S, T: TlsConnect<S>> TlsConnect<S> for Pool<T>
+impl<S, T: TlsConnect<S>> TlsConnect<S> for Guard<T>
 where
     T::Future: Send + 'static,
 {
@@ -41,7 +53,7 @@ where
         Box::pin(async move {
             Ok(Checked {
                 inner: handshake.await?,
-                remaining: OFFER,
+                remaining: self.1,
             })
         })
     }
@@ -70,13 +82,13 @@ impl<T: AsyncRead + Unpin> AsyncRead for Checked<T> {
         // A matching partial frame cannot trigger a response. Never forward
         // the mismatching byte, even across fragmented TLS records.
         let len = buf.remaining().min(self.remaining.len());
-        let mut bytes = [0; OFFER.len()];
+        let mut bytes = [0; SCRAM.len()];
         let mut part = ReadBuf::new(&mut bytes[..len]);
         ready!(Pin::new(&mut self.inner).poll_read(cx, &mut part))?;
         let Some(rest) = self.remaining.strip_prefix(part.filled()) else {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "expected pool SCRAM-SHA-256",
+                "unexpected authentication challenge",
             )));
         };
         self.remaining = rest;
@@ -106,10 +118,10 @@ mod tests {
     use super::*;
     use std::task::Waker;
 
-    fn read(bytes: &[u8], chunk: usize) -> io::Result<Vec<u8>> {
+    fn read(offer: &'static [u8], bytes: &[u8], chunk: usize) -> io::Result<Vec<u8>> {
         let mut stream = Checked {
             inner: bytes,
-            remaining: OFFER,
+            remaining: offer,
         };
         let mut output = vec![];
         let mut cx = Context::from_waker(Waker::noop());
@@ -128,16 +140,18 @@ mod tests {
 
     #[test]
     fn only_exact_offer_then_passthrough() {
-        let bytes = [OFFER, b"subsequent messages"].concat();
-        for chunk in 1..=bytes.len() {
-            assert_eq!(read(&bytes, chunk).unwrap(), bytes);
-            for i in 0..OFFER.len() {
-                let mut bad = bytes.clone();
-                bad[i] ^= 1;
-                assert_eq!(
-                    read(&bad, chunk).unwrap_err().kind(),
-                    io::ErrorKind::InvalidData
-                );
+        for offer in [SCRAM, TOKEN] {
+            let bytes = [offer, b"subsequent messages"].concat();
+            for chunk in 1..=bytes.len() {
+                assert_eq!(read(offer, &bytes, chunk).unwrap(), bytes);
+                for i in 0..offer.len() {
+                    let mut bad = bytes.clone();
+                    bad[i] ^= 1;
+                    assert_eq!(
+                        read(offer, &bad, chunk).unwrap_err().kind(),
+                        io::ErrorKind::InvalidData
+                    );
+                }
             }
         }
     }

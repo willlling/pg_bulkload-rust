@@ -43,9 +43,13 @@ PGHOST=db.example.org PGPORT=5432 PGDATABASE=demo PGUSER=importer \
 - `--ca-file` 仅信任指定的 PEM 根证书。若希望信任系统中的更多签发机构，可将示例中的 `--ca-file /secure/db-ca.pem` 整段替换为 `--system-roots`。两种来源不合并、不相互回退。Unix 套接字不接受这两个选项，`--dry-run` 只检查参数组合。
 - `--system-roots` 通过 rustls-native-certs 从 Linux 的 OpenSSL 证书路径或 macOS 的用户、管理员和系统信任设置加载根证书，验证仍由 rustls 执行。请确保进程环境可信，尤其是 `SSL_CERT_FILE` 和 `SSL_CERT_DIR`，它们可覆盖平台发现。要使用平台默认根库，请取消设置这两个变量。加载器报错或没有可用根证书时连接失败，rustls 会跳过无法解析的旧证书。
 - 服务端应配置 `hostssl`、`scram-sha-256` 和 SCRAM 密码验证器。驱动强制通道绑定（SCRAM-SHA-256-PLUS），拒绝 trust、明文口令、MD5 和无通道绑定的认证。需要驱动支持的证书签名算法（如 RSA SHA-256），不适用于中途终止 TLS 且不支持相同通道绑定的代理。
-- TCP 必须且只能选择一种密码来源。可显式设置 [PGPASSFILE](docs/pgpass.md) 按连接匹配，或使用以下两种单密码方式之一。优先用私有目录中的普通文件（0600 或 0400，拒绝末级符号链接和组或其他用户权限），最多 4096 字节，允许一个末尾 LF 或 CRLF。也可将示例的 `--password-file /secure/importer.pass` 换为 `--password-env`，由密钥管理工具预先注入 `PGBULK_PASSWORD`。环境变量可能被同权限进程读取。密码为非空 UTF-8 单行，保留空格，禁止 NUL。不要把密码写在命令里或启用 shell 跟踪。
+- 普通 TCP 密码登录必须且只能选择一种密码来源。可显式设置 [PGPASSFILE](docs/pgpass.md) 按连接匹配，或使用以下两种单密码方式之一。优先用私有目录中的普通文件（0600 或 0400，拒绝末级符号链接和组或其他用户权限），最多 4096 字节，允许一个末尾 LF 或 CRLF。也可将示例的 `--password-file /secure/importer.pass` 换为 `--password-env`，由密钥管理工具预先注入 `PGBULK_PASSWORD`。环境变量可能被同权限进程读取。密码为非空 UTF-8 单行，保留空格，禁止 NUL。不要把密码写在命令里或启用 shell 跟踪。
 - TCP 从解析主机到认证完成总计限时 10 秒，包含所有地址尝试。文件读取、认证后的查询、COPY 和提交不受此期限约束。连接失败时先检查主机与端口、TLS、CA 与证书名称，28P01 表示凭据无效。不会输出服务端认证错误详情。
 - `--dry-run` 仍检查选项组合，但不读取连接环境、证书或密码文件，不解析主机或连接数据库。
+
+### 外部 IAM 短期令牌
+
+服务要求以短期令牌登录时，可用 [`--iam-token-file`](docs/iam.md) 替换整个普通密码选项。令牌由用户在外部签发，仅在验证服务端 TLS 身份并收到指定的密码挑战后发送。不与会话池、客户端证书或其他凭据混用。
 
 ### 受信任的会话连接池
 

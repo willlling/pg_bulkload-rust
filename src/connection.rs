@@ -24,7 +24,7 @@ mod timezone;
 
 #[derive(clap::Args)]
 pub struct Connection {
-    /// Use verified TLS and SCRAM over TCP to PGHOST (10 second connection deadline)
+    /// Use verified TCP TLS to PGHOST (10s deadline). Default SCRAM-PLUS
     /// with PGPASSFILE, --password-file or --password-env
     #[arg(long, requires = "trust")]
     tcp: bool,
@@ -45,6 +45,9 @@ pub struct Connection {
     /// Read the password from PGBULK_PASSWORD
     #[arg(long, group = "credential", requires = "tcp")]
     password_env: bool,
+    /// Send an externally issued token from a private file only on a verified TLS password challenge
+    #[arg(long, group = "credential", requires = "tcp", conflicts_with_all = ["pool_scram", "dry_run", "cert_file", "key_file"])]
+    iam_token_file: Option<PathBuf>,
     /// Import session zone (UTC or Area/Location). Defaults to server setting.
     /// Dry runs check syntax only.
     #[arg(long, value_parser = timezone::Parser)]
@@ -125,7 +128,8 @@ fn tls(roots: RootCertStore, identity: &identity::Identity) -> Result<MakeRustls
     Ok(MakeRustlsConnect::new(config))
 }
 
-mod pool;
+mod challenge;
+mod iam;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -145,10 +149,13 @@ fn password_file_rules() {
 }
 
 // Keep server text and the driver's source chain out of CLI diagnostics.
-fn connection_error(error: postgres::Error) -> anyhow::Error {
+fn connection_error(error: postgres::Error, iam: bool) -> anyhow::Error {
     use rustls::CertificateError;
     use std::error::Error;
     if error.code() == Some(&postgres::error::SqlState::INVALID_PASSWORD) {
+        if iam {
+            return anyhow!("IAM authentication failed (28P01)");
+        }
         return anyhow!("authentication failed (28P01): check password and client identity");
     }
     let tls_error = error
@@ -166,6 +173,9 @@ fn connection_error(error: postgres::Error) -> anyhow::Error {
         Some(rustls::Error::InvalidCertificate(_)) => {
             anyhow!("TLS certificate verification failed")
         }
+        _ if iam => {
+            anyhow!("TCP connection failed: check TLS, IAM token and authentication challenge")
+        }
         _ => anyhow!(
             "TCP connection failed: {error} (check host, port, server TLS support and SCRAM channel binding)"
         ),
@@ -176,6 +186,19 @@ mod pgpass;
 
 impl Connection {
     pub fn validate_credentials(&self) -> Result<Option<PathBuf>> {
+        if self.iam_token_file.is_some() {
+            ensure!(
+                self.tcp
+                    && !self.pool_scram
+                    && !self.password_env
+                    && self.password_file.is_none()
+                    && ["PGPASSFILE", "PGPASSWORD", "PGBULK_PASSWORD"]
+                        .iter()
+                        .all(|k| env::var_os(k).is_none()),
+                "--iam-token-file requires dedicated TCP credentials; unset PGPASSFILE, PGPASSWORD and PGBULK_PASSWORD"
+            );
+            return Ok(None);
+        }
         if !self.tcp {
             return Ok(None);
         }
@@ -208,6 +231,8 @@ impl Connection {
         let password = if self.password_env {
             env::var("PGBULK_PASSWORD")
                 .map_err(|_| anyhow!("missing or invalid PGBULK_PASSWORD"))?
+        } else if let Some(path) = &self.iam_token_file {
+            iam::read(path)?
         } else if let Some(path) = passfile {
             pgpass::password(path, &host, port, &config)?
         } else {
@@ -229,12 +254,18 @@ impl Connection {
         // The driver's socket timeout does not cover DNS, TLS or authentication.
         // Only this CLI's main thread can start a transaction after receiving the client.
         let (send, recv) = mpsc::channel();
+        let iam = self.iam_token_file.is_some();
         let pool = self.pool_scram;
         std::thread::spawn(move || {
-            let result = if pool {
+            let result = if iam || pool {
+                let guard = if iam {
+                    challenge::Guard::iam(tls)
+                } else {
+                    challenge::Guard::pool(tls)
+                };
                 config
                     .channel_binding(ChannelBinding::Disable)
-                    .connect(pool::Pool(tls))
+                    .connect(guard)
             } else {
                 config.channel_binding(ChannelBinding::Require).connect(tls)
             };
@@ -242,7 +273,7 @@ impl Connection {
         });
         recv.recv_timeout(TIMEOUT)
             .context("TCP connection failed or timed out (10s)")?
-            .map_err(connection_error)
+            .map_err(|err| connection_error(err, iam))
     }
 
     pub fn connect(&self) -> Result<Client> {
