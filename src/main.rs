@@ -1,6 +1,7 @@
 mod checkpoint;
 mod connection;
 mod csv;
+mod input;
 mod outcome;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, Parser};
@@ -21,7 +22,7 @@ mod mapping;
 #[command(mut_args = prefix::conflicts)]
 #[command(
     version,
-    about = "Stream UTF-8 CSV into PostgreSQL over a trusted socket or verified TLS"
+    about = "Stream CSV (UTF-8 by default) into PostgreSQL over a trusted socket or verified TLS"
 )]
 #[command(group(clap::ArgGroup::new("limits").multiple(true)))]
 #[command(mut_args = staged::conflicts)]
@@ -41,6 +42,8 @@ struct Args {
     /// CSV file, defaults to stdin
     #[arg(default_value = "-")]
     input: PathBuf,
+    #[command(flatten)]
+    transform: input::Options,
     /// Replace one ordinary table after staging a nonempty input
     #[arg(long, conflicts_with = "upsert")]
     truncate: bool,
@@ -440,7 +443,7 @@ fn import(args: Args) -> Result<()> {
         None => Box::new(io::stdin().lock()),
         Some(file) => Box::new(BufReader::new(file)),
     };
-    let mut records = Records::new(reader, dialect);
+    let mut records = Records::new(args.transform.apply(reader)?, dialect);
     let columns = if args.map_header {
         records.header_names()?
     } else {

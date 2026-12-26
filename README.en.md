@@ -132,3 +132,14 @@ Run both scripts as a non-root user with matching versions of initdb, pg_ctl, po
 
 - `postgres.sh` disables TCP and enables trust only on a private socket. It runs the live tests skipped by default, including rollback across batches, row isolation, exceeded limits, triggers that suppress rows, and simulated system errors.
 - `tls.sh` listens only on loopback, generates a temporary CA and server certificate, creates a disposable SCRAM user, and records encryption status for import sessions via pg_stat_ssl. It checks exact field values, two password sources, row isolation, and strict rollback. It verifies that an incorrect CA, a hostname mismatch, a wrong password, and a server without TLS all cause failure without writes. It also uses a control file to import multiple batches from stdin, checks rollback when each category exceeds its limit, verifies retries, default date order, and reject log redaction, and scans output, reject files, and server logs for test passwords.
+
+## Streaming decompression and source encoding
+
+Files and stdin accept `--compression gzip|zstd` and `--source-encoding utf-8|gbk|gb18030|latin1` separately or together. The default remains uncompressed UTF-8. To validate compressed GB18030 input with a header offline, run
+
+```sh
+target/debug/pg-bulkload-rust --dry-run --schema public --table notes --map-header \
+  --compression gzip --source-encoding gb18030 notes.csv.gz
+```
+
+See [streaming input, transaction limits and resource measurements](docs/stream-input.md#streaming-input).
