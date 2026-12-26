@@ -150,6 +150,9 @@ fn import(args: Args, size: i64, status: &mut Status) -> Result<()> {
     if args.header {
         ensure!(records.next()?.context("header")?.width == width, "width")
     }
+    // Scheduling is not part of checkpoint-v1. Keep one ordered stream across
+    // prefix replay and every transaction, including any buffered lookahead.
+    let mut records = crate::csv::parallel::Input::new(records, args.threads)?;
     status.phase = "ledger, target or binding validation failed; no batch started";
     let (mut tx, oid, binding) = begin(&mut client, &args, &target, &seed)?;
     let (job, mut committed, mut complete) = register(
@@ -187,7 +190,7 @@ fn import(args: Args, size: i64, status: &mut Status) -> Result<()> {
             current == oid && fingerprint == binding,
             "structure changed"
         );
-        // A full batch never parses the next record. At an exact multiple,
+        // A full batch never consumes the next record. At an exact multiple,
         // the next transaction confirms EOF with a zero-row COPY.
         let mut batch = || -> Result<i64> {
             let mut writer = tx.copy_in(&sql)?;

@@ -7,11 +7,7 @@ pub fn conflicts(command: clap::Command) -> clap::Command {
     command.mut_args(|arg| {
         // A conflicting required argument can waive clap's requires check,
         // so resume must also conflict directly.
-        if arg.get_id() != "commit_rows" && arg.get_id() != "resume" {
-            return arg;
-        }
-        let arg = arg.conflicts_with("threads");
-        if has_mapping {
+        if has_mapping && (arg.get_id() == "commit_rows" || arg.get_id() == "resume") {
             arg.conflicts_with("map_header")
         } else {
             arg
@@ -40,13 +36,25 @@ fn optional_modes_conflict_only_when_registered() {
             vec!["load", "--commit-rows", "2", "--threads=4"],
             vec!["load", "--threads", "4", "--commit-rows=2", "--resume=id"],
             vec!["load", "--resume", "id", "--commit-rows=2", "--threads=2"],
-            vec!["load", "--threads=4", "--threads", "4"],
-            vec!["load", "--resume=id", "--threads=4"],
+        ] {
+            conflicts(command.clone())
+                .try_get_matches_from(args)
+                .unwrap();
+        }
+        for (args, kind) in [
+            (
+                vec!["load", "--threads=4", "--threads", "4"],
+                ErrorKind::ArgumentConflict,
+            ),
+            (
+                vec!["load", "--resume=id", "--threads=4"],
+                ErrorKind::MissingRequiredArgument,
+            ),
         ] {
             let err = conflicts(command.clone())
                 .try_get_matches_from(args)
                 .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+            assert_eq!(err.kind(), kind);
         }
     }
     for args in [
