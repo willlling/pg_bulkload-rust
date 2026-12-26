@@ -103,7 +103,7 @@ struct Args {
     /// Commit this many data records per transaction (see docs/checkpoints.md)
     #[arg(long, conflicts_with_all=["control","dry_run","rejects"],value_parser=clap::value_parser!(i64).range(1..))]
     commit_rows: Option<i64>,
-    /// Continue this existing checkpoint UUID. Repeat all original options.
+    /// Continue a checkpoint UUID. Repeat original options except the optional worker count.
     #[arg(long, requires = "commit_rows")]
     resume: Option<String>,
 }

@@ -65,6 +65,23 @@ fn boundaries() {
 }
 
 #[test]
+fn ordered_error_after_header_and_complete_batches() {
+    let data = b"id,note\r\n1,\"a\r\nb\"\r\n2,NULL\r\n3,\"\"\r\n4,\xe9\x9b\xaa\r\n5,\"x";
+    for threads in [None, Some(2), Some(8)] {
+        let mut records = Records::new(data.as_slice(), dialect());
+        assert_eq!(records.next().unwrap().unwrap().width, 2);
+        let mut input = Input::new(records, threads).unwrap();
+        for line in [2, 4, 5, 6] {
+            assert_eq!(input.next().unwrap().unwrap().line, line);
+        }
+        assert_eq!(
+            input.next().err().unwrap().to_string(),
+            "CSV starting at line 7"
+        );
+    }
+}
+
+#[test]
 fn concurrent_jobs_then_worker_failure() {
     let mut pool = Pool::default();
     let barrier = Arc::new(Barrier::new(2));
