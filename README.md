@@ -138,3 +138,14 @@ bash tests/tls.sh
 
 - `postgres.sh` 禁用 TCP，仅在私有套接字上启用 trust，执行默认跳过的 live 测试，包括跨批回滚、隔离、超限、触发器吞行及模拟系统错误。
 - `tls.sh` 只监听回环地址，生成临时 CA、服务证书和一次性 SCRAM 用户，通过 pg_stat_ssl 记录导入会话的加密状态。先用实际平台根库拒绝临时 CA，再用进程内的 `SSL_CERT_FILE` 指定临时根，验证直连、PGPASSFILE、mTLS 和可选会话池。测试不安装任何证书。Linux 和 macOS 构建另用 `bash tests/platform-roots.sh` 检查实际根库非空。脚本验证字段精确值、三种密码来源、隔离和严格回滚，检查错误 CA、名称不匹配、错误密码与无 TLS 服务均失败且无写入。还会通过控制文件从 stdin 导入跨批数据，验证两类错误分别超限后的回滚、重试、默认日期顺序及拒绝日志脱敏，并扫描输出、拒绝文件和服务日志中的测试密码。
+
+## 流式解压与源编码
+
+文件和 stdin 均可显式指定 `--compression gzip|zstd`、`--source-encoding utf-8|gbk|gb18030|latin1`，也可组合使用。默认仍读未压缩的 UTF-8。以下命令按表头离线检查压缩的 GB18030 数据。
+
+```sh
+target/debug/pg-bulkload-rust --dry-run --schema public --table notes --map-header \
+  --compression gzip --source-encoding gb18030 notes.csv.gz
+```
+
+详见[流式输入、事务限制与资源对照](docs/stream-input.md)。

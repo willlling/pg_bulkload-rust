@@ -6,6 +6,9 @@ rust-version = "1.94"
 publish = false
 
 [dependencies]
+encoding_rs = "0.8"
+flate2 = "1"
+zstd = { version = "0.13", default-features = false }
 rustix = { version = "1", features = ["fs", "process"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
